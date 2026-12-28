@@ -4,6 +4,44 @@ import { hasMatchEvent, getCommunityRoster } from '../../db/queries.ts';
 
 const MIN_DEFICIT = 8;
 
+export interface Deficit {
+  playerTeam: string;
+  /** Biggest gap the winners were behind by; 0 when they never trailed. */
+  maxDeficit: number;
+  /** Score at that gap — the earliest such point when several tie. */
+  displayedPoint: { player: number; opponent: number };
+  playerScore: number;
+  opponentScore: number;
+}
+
+/**
+ * How far behind the winners fell, from the round-by-round winners. Shared with
+ * the year digest, which reads the matches themselves: matches stored before
+ * this detector existed have no event.
+ *
+ * Null when no team's round wins match `roundsWon` (corrupt data).
+ */
+export function findDeficit(rounds: Array<{ r: number; w: string }>, roundsWon: number | null): Deficit | null {
+  const winsByTeam = new Map<string, number>();
+  for (const r of rounds) winsByTeam.set(r.w, (winsByTeam.get(r.w) ?? 0) + 1);
+  const playerTeam = [...winsByTeam].find(([, count]) => count === roundsWon)?.[0];
+  if (!playerTeam) return null;
+
+  let playerScore = 0;
+  let opponentScore = 0;
+  let maxDeficit = 0;
+  let displayedPoint = { player: 0, opponent: 0 };
+  for (const r of rounds.slice().sort((a, b) => a.r - b.r)) {
+    if (r.w === playerTeam) playerScore++;
+    else opponentScore++;
+    if (opponentScore - playerScore > maxDeficit) {
+      maxDeficit = opponentScore - playerScore;
+      displayedPoint = { player: playerScore, opponent: opponentScore };
+    }
+  }
+  return { playerTeam, maxDeficit, displayedPoint, playerScore, opponentScore };
+}
+
 export const matchComebackDetector: Detector = {
   type: 'match_comeback',
   detect: async (record: MatchRecord, _prev: MatchRecord[], deps?: DetectorDeps): Promise<DetectedEvent[]> => {
@@ -23,39 +61,9 @@ export const matchComebackDetector: Detector = {
     // "comeback" message).
     if (await hasMatchEvent(deps!.db, 'match_comeback', record.match_id)) return [];
 
-    // Identify the player's team_id: it's the team whose round-win count equals
-    // record.team_rounds_won. Bail out if no team matches (corrupt data).
-    const winsByTeam = new Map<string, number>();
-    for (const r of rounds) {
-      winsByTeam.set(r.w, (winsByTeam.get(r.w) ?? 0) + 1);
-    }
-    let playerTeam: string | null = null;
-    for (const [team, count] of winsByTeam) {
-      if (count === record.team_rounds_won) {
-        playerTeam = team;
-        break;
-      }
-    }
-    if (!playerTeam) return [];
-
-    // Walk rounds in order. The displayed score is the point of MAX gap
-    // (opponent - player). Where two points tie on gap, we keep the first —
-    // i.e. the earlier point, with the smaller opponent score. The exit
-    // criterion is max gap >= MIN_DEFICIT; matches that never crossed the
-    // threshold are dropped.
-    let playerScore = 0;
-    let opponentScore = 0;
-    let maxDeficit = 0;
-    let displayedPoint = { player: 0, opponent: 0 };
-    for (const r of rounds.slice().sort((a, b) => a.r - b.r)) {
-      if (r.w === playerTeam) playerScore++;
-      else opponentScore++;
-      const deficit = opponentScore - playerScore;
-      if (deficit > maxDeficit) {
-        maxDeficit = deficit;
-        displayedPoint = { player: playerScore, opponent: opponentScore };
-      }
-    }
+    const comeback = findDeficit(rounds, record.team_rounds_won ?? null);
+    if (!comeback) return [];
+    const { playerTeam, maxDeficit, displayedPoint, playerScore, opponentScore } = comeback;
 
     if (maxDeficit < MIN_DEFICIT) return [];
 
