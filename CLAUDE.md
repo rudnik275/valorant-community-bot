@@ -23,7 +23,7 @@ Domain terms in `CONTEXT.md`. Read it before naming things.
 
 Read `~/.claude/CLAUDE.md` first — it has the global secrets contract. Project specifics:
 
-- Secrets live in 1Password vault `valorant-community-bot` — bot token, Henrik and OpenAI keys, CI deploy key. The only outside secret is the Litestream S3 key in shared vault `SlotRanker`, referenced from `.env.vps.1password`.
+- Secrets live in 1Password vault `valorant-community-bot` — bot token, Henrik and OpenAI keys, CI deploy key. The only outside secret is the backup S3 key (`LITESTREAM_S3_*`, a historical name) in shared vault `SlotRanker`, referenced from `.env.vps.1password`.
 - `.env.1password` (app secrets) and `.env.vps.1password` (VPS-only) are committed and contain `op://` references — safe.
 - Local: run anything that needs secrets via `with-secrets <cmd>`. It runs without Touch ID — also in background sessions — through a read-only Service Account on `valorant-community-bot` whose token sits in the Keychain item named by the gitignored `.op-sa-item` (#359). `op run` fails on any reference that account cannot read, so a secret from another vault goes into `.env.vps.1password`, never into `.env.1password`.
 - Deploy env to VPS: `SSH_HOST=46.62.229.131 ./scripts/deploy-env.sh` (user only — AI sessions cannot run this; secrets would enter the transcript).
@@ -58,6 +58,10 @@ This is a private friend-group bot. Comparative stats, K/D, winrates, opponents'
 - Push to `master` → GitHub Actions builds amd64 image → ghcr.io → SSH deploy → 60s health-gate → rollback on failure.
 - **No branch protection** (free-tier private repo). Auto-merge fires immediately. Verify CI green via `gh pr checks <PR#>` before claiming "done"; if CI failed, roll forward with a fix-up PR — don't leave master red.
 - VPS / tunnel / Cloudflare config — see user memory `project_deployment_state.md`.
+
+## Backups
+
+Nightly at 05:00 Kyiv the bot stores a trimmed copy of the database in Hetzner Object Storage and opens it to check it; a failure reaches the owner as a DM (ADR 0006). A new table is backed up automatically. Make one by hand before a risky prod change: `docker exec valorant-bot-app bun run src/server/backup/run.ts`. Restore: `docs/runbook/restore-backup.md`.
 
 ## Inspecting prod data
 

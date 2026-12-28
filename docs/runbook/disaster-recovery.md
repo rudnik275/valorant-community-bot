@@ -3,7 +3,7 @@
 Procedure for bringing up a replacement Hetzner CAX11 after the primary server is lost.
 
 **RTO target:** 30 minutes from ordering the new server to `curl /healthz` returning 200.
-**RPO target:** ~10 seconds (Litestream continuously streams WAL segments to Hetzner Object Storage).
+**RPO target:** 24 hours (nightly backup at 05:00 Kyiv, [ADR 0006](../adr/0006-nightly-slim-backup.md)). The scanner refills each player's last ~10 matches from Henrik by itself.
 
 ---
 
@@ -29,7 +29,7 @@ Everything in this checklist must be ready **before** a disaster occurs. Verify 
 >
 > | item | bucket | this bot |
 > |---|---|---|
-> | `hetzner-s3-backups` | `slotrankerbackups` (fsn1) | ✅ this is the one — Litestream writes under `valorant-bot/` |
+> | `hetzner-s3-backups` | `slotrankerbackups` (fsn1) | ✅ this is the one — backups go under `valorant-bot/backups/` |
 > | `hetzner-s3` | `slotranker-files` (hel1) | ❌ different bucket, unrelated app |
 >
 > `hetzner-s3-backups` is the OLDER credential: it was renamed, and its former
@@ -181,7 +181,6 @@ ssh deploy@<VPS_IP> 'cd /opt/_infra/watchtower && docker compose up -d'
 ```bash
 ssh deploy@<VPS_IP> 'mkdir -p /opt/valorant-bot'
 scp infra/valorant-bot/docker-compose.prod.yml deploy@<VPS_IP>:/opt/valorant-bot/docker-compose.yml
-scp infra/valorant-bot/litestream.yml deploy@<VPS_IP>:/opt/valorant-bot/
 ```
 
 ---
@@ -207,19 +206,19 @@ See `.env.example` in the repo root for the full list of required variables.
 
 ---
 
-### Step 13 — Restore the database from Litestream backup
+### Step 13 — Restore the database from the nightly backup
 
 > **Important:** Do this **before** starting the app container.
 
 The restore script is bundled inside the app container image. Run it via Docker:
 
 ```bash
-ssh deploy@<VPS_IP> 'cd /opt/valorant-bot && docker compose run --rm app bash scripts/litestream-restore.sh'
+ssh deploy@<VPS_IP> 'cd /opt/valorant-bot && docker compose run --rm --no-deps app bun run scripts/restore-backup.ts --apply'
 ```
 
-For full details on what the script does, expected output, and troubleshooting see [`docs/runbook/litestream-restore.md`](litestream-restore.md).
+For choosing an older backup and troubleshooting see [`restore-backup.md`](restore-backup.md).
 
-If no replica exists yet (first-ever deploy), the script exits cleanly — proceed to step 14.
+If no backup exists yet (first-ever deploy), the script exits cleanly — proceed to step 14.
 
 ---
 
@@ -291,16 +290,16 @@ See [`docs/runbook/staged-rollout-checklist.md`](staged-rollout-checklist.md) fo
 - Confirm the Hetzner firewall allows outbound 443/TCP (it does by default).
 - Check Cloudflare Zero Trust dashboard: **Networks → Tunnels** — the tunnel should show as `Active` within ~60 seconds.
 
-### Litestream restore fails
+### Database restore fails
 
-**Symptom:** Script exits with error or `integrity_check` fails.
+**Symptom:** The script exits with an error. The current database is not touched in that case.
 
-See the troubleshooting table in [`docs/runbook/litestream-restore.md`](litestream-restore.md).
+See the troubleshooting table in [`restore-backup.md`](restore-backup.md).
 
 Quick actions:
 - S3 auth error → verify `LITESTREAM_S3_ACCESS_KEY_ID` and `LITESTREAM_S3_SECRET_ACCESS_KEY` in `/opt/valorant-bot/.env`.
-- Integrity check fails → restore is corrupt; try an earlier snapshot with `litestream restore -timestamp <earlier-ts>`.
-- No replica → fresh deploy, skip restore.
+- `backup is corrupt` → restore an earlier one: run the script without `--apply` to list them.
+- No backups → fresh deploy, skip restore.
 
 ### App starts but bot does not respond in Telegram
 
@@ -319,7 +318,7 @@ Quick actions:
 
 ## Related
 
-- [`litestream-restore.md`](litestream-restore.md) — full DB restore procedure
+- [`restore-backup.md`](restore-backup.md) — full DB restore procedure
 - [`setup-from-scratch.md`](setup-from-scratch.md) — first-time setup (one-time owner steps)
 - [`staged-rollout-checklist.md`](staged-rollout-checklist.md) — staged rollout procedure (issue #20)
 - [`secrets-rotation.md`](secrets-rotation.md) — Phase 4 secrets rotation to 1Password (issue #21)
