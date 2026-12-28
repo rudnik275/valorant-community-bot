@@ -5,7 +5,7 @@
  * kill of all ten players, stored once per community member in the match. The
  * bot reads other people's kills only while detecting events right after the
  * scan. Records, aces and knives need the player's OWN kills, so the backup
- * keeps those and drops the rest: ~95 MB of SQLite, ~10 MB gzipped.
+ * keeps those and drops the rest: ~95 MB of SQLite, ~8 MB gzipped.
  *
  * The result is a complete database with the live schema, so restoring is
  * "put the file in place and start the bot" — migrations and

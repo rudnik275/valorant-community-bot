@@ -33,7 +33,7 @@ The owner asked to back up only what matters (2026-12-28).
 
 ## Consequences
 
-- One backup is about 10 MB instead of 158 MB.
+- One backup is about 8 MB instead of 158 MB.
 - Up to a day of data can be lost instead of seconds. Accepted for a
   friend-group bot: the scanner refills each player's last ~10 matches, and a
   nick entered that day is entered again.
