@@ -18,6 +18,7 @@ import {
   makeTestDailyDigestHandler,
   makeTestDigestImageHandler,
   makeTestRuntimeEventsHandler,
+  OWNER_TELEGRAM_ID,
 } from './bot/test-commands.ts';
 import { makeCongratsHandler, makeCongratsCallbackHandler } from './bot/congrats-command.ts';
 import { setupAdminCommandsForOwner } from './bot/setup-admin-commands.ts';
@@ -47,10 +48,12 @@ import { startRetryPendingOnboardLoop } from './cron/retry-pending-onboard.ts';
 import { startReconcileMembershipLoop } from './cron/reconcile-membership.ts';
 import { rebuildAllRecords } from './publisher/records-rebuild.ts';
 import { safeSendMessage } from './lib/safe-telegram.ts';
-import { send, sendPhotoExempt, InputFile } from './lib/telegram-send.ts';
+import { send, sendExempt, sendPhotoExempt, InputFile } from './lib/telegram-send.ts';
 import { sendRichMessageHtml } from './lib/rich-message.ts';
 import { sendEphemeralHtml, notifyUserQuietly } from './lib/ephemeral-message.ts';
 import type { MemberGateDeps } from './gate/member-gate.ts';
+import { startBackupLoop } from './backup/loop.ts';
+import { isBackupConfigured } from './backup/s3-store.ts';
 import { MINI_APP_LINK } from '../shared/mini-app-link.ts';
 import { isPublishingEnabled } from './lib/silent-period.ts';
 
@@ -316,6 +319,15 @@ if (process.env['SCANNER_DISABLED'] !== 'true') {
       getChatMember: (chatId, userId) => bot!.api.getChatMember(chatId, userId),
       rebuildRecords: rebuildAllRecords,
     });
+
+    if (isBackupConfigured()) {
+      startBackupLoop({
+        // sendExempt: the destination is the hardcoded owner's own DM.
+        notifyOwner: (text) => sendExempt(bot!.api, OWNER_TELEGRAM_ID, text),
+      });
+    } else {
+      logger.warn({ module: 'backup' }, 'Backup storage is not configured — nightly backup disabled');
+    }
 
     startRetryPendingOnboardLoop({
       db,

@@ -58,28 +58,30 @@ Verify in Cloudflare Dashboard → **DNS** that the record exists (orange cloud 
 
 ---
 
-### 1.5 Hetzner Object Storage (Litestream backups)
+### 1.5 Hetzner Object Storage (nightly backups)
 
 1. Log in to [Hetzner Console](https://console.hetzner.cloud/).
 2. Go to **Object Storage** → **Create Bucket**.
-   - Bucket name: `valorant-bot-litestream`
+   - Bucket name: `valorant-bot-backups`
    - Region: choose closest (e.g. `fsn1` for Falkenstein).
 3. Go to **S3 Credentials** → **Generate Credentials**.
    - Save the Access Key ID and Secret Access Key immediately (shown only once).
 4. Record the following — you will add them to `/opt/valorant-bot/.env` on the VPS:
 
 ```
-LITESTREAM_S3_BUCKET=valorant-bot-litestream
+LITESTREAM_S3_BUCKET=valorant-bot-backups
 LITESTREAM_S3_ACCESS_KEY_ID=<your-access-key-id>
 LITESTREAM_S3_SECRET_ACCESS_KEY=<your-secret-access-key>
-LITESTREAM_S3_ENDPOINT=https://valorant-bot-litestream.<region>.your-objectstorage.com
+LITESTREAM_S3_ENDPOINT=https://<region>.your-objectstorage.com
 ```
+
+The `LITESTREAM_` prefix is historical: the bot's own nightly backup reads these (ADR 0006).
 
 Replace `<region>` with the actual region slug (e.g. `fsn1`).
 
 > **Security:** These are placeholder/dev credentials in Phase 0–3. Real prod credentials will be rotated to 1Password in Phase 4 (see `docs/runbook/secrets-rotation.md`, issue #21).
 
-See also `docs/runbook/litestream-restore.md` for restore procedure.
+See also `docs/runbook/restore-backup.md` for restore procedure.
 
 ---
 
@@ -230,9 +232,9 @@ Spin up the server and bring the app online. This is the same sequence as the di
 
 **Follow [`docs/runbook/disaster-recovery.md`](disaster-recovery.md) steps 1–15.**
 
-The only difference from DR is step 13 (Litestream restore):
+The only difference from DR is step 13 (database restore):
 - **First-time setup:** skip step 13 — there is no backup yet. The app creates a fresh empty database on first start.
-- **DR (replacing a dead server):** run step 13 to restore from the most recent Litestream snapshot.
+- **DR (replacing a dead server):** run step 13 to restore the most recent nightly backup.
 
 ---
 
@@ -328,7 +330,7 @@ If you forget this step, the bot joins groups successfully but silently ignores 
 
 | Document | Purpose |
 |----------|---------|
-| [`disaster-recovery.md`](disaster-recovery.md) | Replace a dead VPS in <30 minutes (RTO 30 min, RPO ~10s) |
-| [`litestream-restore.md`](litestream-restore.md) | Full DB restore procedure from Hetzner Object Storage |
+| [`disaster-recovery.md`](disaster-recovery.md) | Replace a dead VPS in <30 minutes (RTO 30 min, RPO 24 h) |
+| [`restore-backup.md`](restore-backup.md) | Full DB restore procedure from Hetzner Object Storage |
 | [`staged-rollout-checklist.md`](staged-rollout-checklist.md) | Soft-launch checklist and silent-period management (issue #20) |
 | [`secrets-rotation.md`](secrets-rotation.md) | Phase 4: rotate all secrets from plaintext to 1Password (issue #21) |

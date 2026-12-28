@@ -3,7 +3,7 @@
 Quality gate between staging (test-chat only) and soft-launch (real community group).
 Walk through every section in order. Do not proceed to the next section until all boxes in the current one are ticked.
 
-**Depends on:** `docs/runbook/disaster-recovery.md`, `docs/runbook/litestream-restore.md`, `docs/runbook/setup-from-scratch.md`.
+**Depends on:** `docs/runbook/disaster-recovery.md`, `docs/runbook/restore-backup.md`, `docs/runbook/setup-from-scratch.md`.
 
 > **Rule:** Sections 1–7 must all be green before the owner moves to Phase 4 (issue #21 — secrets-rotation-and-1password) and soft-launch.
 
@@ -18,7 +18,7 @@ Set up the isolated staging environment before running any smoke test.
 - [ ] Bot is admin in the test group with **Promote members** right.
 - [ ] App is running on the VPS: `curl -f https://bot.<your-domain>/healthz` returns `200 OK`.
 - [ ] DB file exists on VPS: `docker exec valorant-bot-app ls /app/data/data.db` — no error.
-- [ ] Litestream is replicating: `docker exec valorant-bot-litestream litestream replicate -config /etc/litestream.yml ls` — no error.
+- [ ] A backup can be made: `docker exec valorant-bot-app bun run src/server/backup/run.ts` — ends with `Backup stored and verified`.
 
 If this is a fresh VPS, follow [`docs/runbook/setup-from-scratch.md`](setup-from-scratch.md) first.
 
@@ -235,13 +235,13 @@ docker exec valorant-bot-app bun run -e "import('./src/server/digest/index.ts').
 **This section is mandatory.** Do not soft-launch until this step is completed on real hardware.
 
 Full procedure: [`docs/runbook/disaster-recovery.md`](disaster-recovery.md).
-Restore sub-procedure: [`docs/runbook/litestream-restore.md`](litestream-restore.md).
+Restore sub-procedure: [`docs/runbook/restore-backup.md`](restore-backup.md).
 
 ### 7.1 Preparation
 
 - [ ] A **second** VPS (Hetzner CAX11 or equivalent) is provisioned for this drill. It will be destroyed afterward.
 - [ ] The staging DB has at least a few rows in all three tables (users, match_records, detected_events) — the fixture from section 3.2 is sufficient.
-- [ ] Litestream has replicated at least one snapshot: verify in Hetzner Object Storage console or via `litestream snapshots`.
+- [ ] At least one backup exists: `docker exec valorant-bot-app bun run scripts/restore-backup.ts` lists it (changes nothing without `--apply`).
 
 ### 7.2 DR drill
 
@@ -250,7 +250,7 @@ Follow all steps in `disaster-recovery.md` on the second VPS:
 - [ ] New VPS created and SSH key installed.
 - [ ] `deploy` user created, Docker installed, repo cloned.
 - [ ] `.env` copied from 1Password / secure offline copy.
-- [ ] Litestream restore completed per `litestream-restore.md` — data from S3 written to `/app/data/data.db`.
+- [ ] Restore completed per `restore-backup.md` — data from S3 written to `/app/data/data.db`.
 - [ ] Docker Compose started: `docker compose up -d`.
 - [ ] `curl -f https://bot.<your-domain>/healthz` returns `200 OK` on the new VPS.
 
