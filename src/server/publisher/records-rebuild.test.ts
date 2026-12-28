@@ -230,6 +230,50 @@ describe('records-rebuild', () => {
     expect(weeklyRecord.value).toBe(2);
   });
 
+  // 2026-12-01: the rebuild was OOM-killed between the clear and the weapon
+  // step, the bot restarted with every weapon record gone, and the digest
+  // announced «Sheriff · 7» as a new record against a real best of 15.
+  it('a rebuild that dies midway leaves the previous records untouched', async () => {
+    sqlite.exec(`INSERT INTO users (telegram_id, riot_puuid) VALUES (1, 'puuid-a')`);
+    const kills = JSON.stringify([
+      { round: 1, weapon: 'Sheriff', attacker_puuid: 'puuid-a', victim_puuid: 'v', attacker_team: 'Blue', victim_team: 'Red' },
+    ]);
+    sqlite.exec(`INSERT INTO match_records (riot_puuid, match_id, started_at, map, agent, kills, deaths, assists, result, rounds_played, kill_events_compact) VALUES ('puuid-a', 'match-a', 1000, 'Ascent', 'Jett', 20, 5, 2, 'win', 25, '${kills}')`);
+    sqlite.exec(`INSERT INTO all_time_records (record_type, weapon, riot_puuid, value, match_id, achieved_at) VALUES ('kills_match', '', 'puuid-a', 20, 'match-a', 1000), ('kills_per_weapon', 'Sheriff', 'puuid-a', 15, 'match-old', 900)`);
+    sqlite.exec(`INSERT INTO weekly_records (record_type, week_iso, riot_puuid, value) VALUES ('mvp_count_week', '2024-W01', 'puuid-a', 2)`);
+    const snapshot = () => [
+      sqlite.prepare(`SELECT * FROM all_time_records ORDER BY record_type, weapon`).all(),
+      sqlite.prepare(`SELECT * FROM weekly_records`).all(),
+    ];
+    const before = snapshot();
+    sqlite.exec(`CREATE TRIGGER die BEFORE INSERT ON all_time_records WHEN NEW.record_type = 'kills_per_weapon' BEGIN SELECT RAISE(ABORT, 'killed midway'); END`);
+
+    await expect(rebuildAllRecords(db)).rejects.toThrow('killed midway');
+
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('kills_per_weapon ignores unreadable kill blobs instead of failing the rebuild', async () => {
+    sqlite.exec(`INSERT INTO users (telegram_id, riot_puuid) VALUES (1, 'puuid-a')`);
+    const good = JSON.stringify([
+      { round: 1, weapon: 'Sheriff', attacker_puuid: 'puuid-a', victim_puuid: 'v', attacker_team: 'Blue', victim_team: 'Red' },
+      { round: 2, weapon: 'Sheriff', attacker_puuid: 'puuid-a', victim_puuid: 'v', attacker_team: 'Blue', victim_team: 'Red' },
+      { round: 3, weapon: 'Sheriff', attacker_puuid: 'someone-else', victim_puuid: 'puuid-a', attacker_team: 'Red', victim_team: 'Blue' },
+      { round: 4, weapon: 'Vandal', attacker_puuid: 'puuid-a', victim_puuid: 'v', attacker_team: 'Blue', victim_team: 'Red' },
+    ]);
+    ['', 'not-json', '{"round":0}', '["text", 5, null]', '[]', good].forEach((blob, i) => {
+      sqlite
+        .prepare(`INSERT INTO match_records (riot_puuid, match_id, started_at, map, agent, kills, deaths, assists, result, rounds_played, kill_events_compact) VALUES ('puuid-a', ?, ?, 'Ascent', 'Jett', 20, 5, 2, 'win', 25, ?)`)
+        .run(`match-${i}`, 1000 + i, blob);
+    });
+
+    await rebuildAllRecords(db);
+
+    expect(
+      sqlite.prepare(`SELECT weapon, value, match_id FROM all_time_records WHERE record_type = 'kills_per_weapon'`).all(),
+    ).toEqual([{ weapon: 'Sheriff', value: 2, match_id: 'match-5' }]);
+  });
+
   it('a tied kills_per_weapon record stays with the earliest match', async () => {
     sqlite.exec(`INSERT INTO users (telegram_id, riot_puuid, riot_name, riot_tag) VALUES (1, 'puuid-late', 'LatePlayer', 'LP'), (2, 'puuid-early', 'EarlyPlayer', 'EP')`);
     const opKills = (puuid: string) => JSON.stringify([1, 2, 3].map((round) => ({

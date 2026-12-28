@@ -5,21 +5,27 @@
  * All functions take an injected `db` parameter — no module-level singleton.
  *
  * clearDerivedRecords(db): DELETE FROM all_time_records + weekly_records.
- * rebuildAllRecords(db, nowMs?): clearDerivedRecords then run all backfill steps.
+ * rebuildAllRecords(db, nowMs?): compute every record first, then swap the
+ *   tables' contents in one short transaction.
  *   `nowMs` decides which digest window is still open — see
- *   backfillWeeklyMvpRecords. Defaults to Date.now(); injected by tests.
+ *   computeWeeklyMvpRecords. Defaults to Date.now(); injected by tests.
  *
  * Idempotent. After a clean rebuild, prev_value/prev_puuid reset to null — acceptable.
+ *
+ * Both SQLite drivers (bun:sqlite in prod, better-sqlite3 in tests) are
+ * synchronous and so are their transactions: every query here must finish with
+ * `.all()` / `.get()` / `.run()`. An `await` would commit the swap early, and
+ * would let a live detector write a record between the reading and the swap.
  */
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyDb = any;
 
-import { asc, desc, isNotNull, and } from 'drizzle-orm';
+import { asc, desc, isNotNull, and, sql } from 'drizzle-orm';
+import type { SQLiteColumn } from 'drizzle-orm/sqlite-core';
 import { matchRecords } from '../db/schema/match_records.ts';
 import { allTimeRecords } from '../db/schema/all_time_records.ts';
 import { weeklyRecords } from '../db/schema/weekly_records.ts';
-import { upsertWeeklyLeader, upsertRecord } from './record-tracker.ts';
 import { computeWeekIso, digestWeekEndFor } from '../lib/kyiv-week.ts';
 
 // --------------------------------------------------------------------------
@@ -54,15 +60,6 @@ export function backfillCanonicalWeapon(raw: string): string {
   return BACKFILL_WEAPON_NAME[raw] ?? raw;
 }
 
-export interface KillEventCompact {
-  round: number;
-  weapon: string;
-  attacker_puuid: string;
-  victim_puuid: string;
-  attacker_team: string;
-  victim_team: string;
-}
-
 /**
  * Tie-break appended to every winner pick below: earliest achievement first.
  *
@@ -93,242 +90,88 @@ const EARLIEST_ACHIEVEMENT_FIRST = [
  * Delete all rows from all_time_records and weekly_records.
  * Call this before rebuilding to avoid stale entries from departed players.
  */
-export async function clearDerivedRecords(db: AnyDb): Promise<void> {
-  await db.delete(allTimeRecords);
-  await db.delete(weeklyRecords);
+export function clearDerivedRecords(db: AnyDb): void {
+  db.delete(allTimeRecords).run();
+  db.delete(weeklyRecords).run();
 }
 
-async function backfillKillsMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(isNotNull(matchRecords.riot_puuid))
-    .orderBy(desc(matchRecords.kills), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.kills <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'kills_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.kills,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
+type AllTimeRecordRow = typeof allTimeRecords.$inferInsert;
+type WeeklyRecordRow = typeof weeklyRecords.$inferInsert;
 
-async function backfillDamageDealtMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.damage_dealt)))
-    .orderBy(desc(matchRecords.damage_dealt), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.damage_dealt == null || top.damage_dealt <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'damage_dealt_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.damage_dealt,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
-
-async function backfillDamageReceivedMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.damage_received)))
-    .orderBy(desc(matchRecords.damage_received), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.damage_received == null || top.damage_received <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'damage_received_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.damage_received,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
-
-async function backfillDeathsMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(isNotNull(matchRecords.riot_puuid))
-    .orderBy(desc(matchRecords.deaths), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.deaths <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'deaths_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.deaths,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
-
-async function backfillHeadshotsMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.headshots)))
-    .orderBy(desc(matchRecords.headshots), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.headshots == null || top.headshots <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'headshots_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.headshots,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
-
-async function backfillLegshotsMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.legshots)))
-    .orderBy(desc(matchRecords.legshots), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.legshots == null || top.legshots <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'legshots_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.legshots,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
+interface MatchRecordSpec {
+  recordType: string;
+  /** The `match_records` column whose maximum is the record. */
+  column: SQLiteColumn;
+  /** Column value → stored record value. Identity when omitted. */
+  toValue?: (raw: number) => number;
 }
 
 /**
- * 🐴 Троянский конь. Wiped by `clearDerivedRecords` like every other type, but
- * never restored — so after any purge the record restarted from zero and the
- * group got a fresh «новый рекорд» on 1, then 3, then 4, then 9 первых смертей
- * over the following week (owner, 2026-08-09).
+ * Records that are simply "the highest value of one column in one match".
+ *
+ * Every such type the live detectors write MUST be listed: the rebuild wipes
+ * them all, and a type that is not restored restarts from zero. That is how
+ * 🐴 Троянский конь gave the group a fresh «новый рекорд» on 1, then 3, then 4,
+ * then 9 первых смертей over one week (owner, 2026-08-09).
  */
-async function backfillDiedFirstRoundsMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
+const MATCH_RECORD_SPECS: MatchRecordSpec[] = [
+  { recordType: 'kills_match', column: matchRecords.kills },
+  { recordType: 'damage_dealt_match', column: matchRecords.damage_dealt },
+  { recordType: 'damage_received_match', column: matchRecords.damage_received },
+  { recordType: 'deaths_match', column: matchRecords.deaths },
+  { recordType: 'headshots_match', column: matchRecords.headshots },
+  { recordType: 'legshots_match', column: matchRecords.legshots },
+  { recordType: 'died_first_rounds_match', column: matchRecords.died_first_rounds },
+  { recordType: 'survived_last_rounds_match', column: matchRecords.survived_last_rounds },
+  {
+    recordType: 'longest_match_minutes',
+    column: matchRecords.game_length_ms,
+    toValue: (ms) => Math.round(ms / 60000),
+  },
+  { recordType: 'longest_match_rounds', column: matchRecords.rounds_played },
+];
+
+function computeMatchRecord(
+  db: AnyDb,
+  { recordType, column, toValue }: MatchRecordSpec,
+): AllTimeRecordRow[] {
+  const top = db
+    .select({
+      riot_puuid: matchRecords.riot_puuid,
+      match_id: matchRecords.match_id,
+      started_at: matchRecords.started_at,
+      raw: column,
+    })
     .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.died_first_rounds)))
-    .orderBy(desc(matchRecords.died_first_rounds), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.died_first_rounds == null || top.died_first_rounds <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'died_first_rounds_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.died_first_rounds,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
+    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(column)))
+    .orderBy(desc(column), ...EARLIEST_ACHIEVEMENT_FIRST)
+    .limit(1)
+    .get();
+  if (!top) return [];
+  const value = toValue ? toValue(top.raw) : top.raw;
+  if (value <= 0) return [];
+  return [toRecordRow(recordType, '', { ...top, value })];
 }
 
-/** ⚓ Якорь — the mirror of died_first_rounds, and wiped by the same rebuild. */
-async function backfillSurvivedLastRoundsMatch(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.survived_last_rounds)))
-    .orderBy(desc(matchRecords.survived_last_rounds), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.survived_last_rounds == null || top.survived_last_rounds <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'survived_last_rounds_match',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.survived_last_rounds,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
+function toRecordRow(
+  recordType: string,
+  weapon: string,
+  best: { riot_puuid: string; match_id: string; started_at: number; value: number },
+): AllTimeRecordRow {
+  return {
+    record_type: recordType,
+    weapon,
+    riot_puuid: best.riot_puuid,
+    value: best.value,
+    match_id: best.match_id,
+    achieved_at: best.started_at,
     prev_value: null,
     prev_puuid: null,
-  }).onConflictDoNothing();
+  };
 }
 
-async function backfillLongestMatchMinutes(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(and(isNotNull(matchRecords.riot_puuid), isNotNull(matchRecords.game_length_ms)))
-    .orderBy(desc(matchRecords.game_length_ms), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.game_length_ms == null || top.game_length_ms <= 0) return;
-  const minutes = Math.round(top.game_length_ms / 60000);
-  if (minutes <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'longest_match_minutes',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: minutes,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
-
-async function backfillLongestMatchRounds(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select()
-    .from(matchRecords)
-    .where(isNotNull(matchRecords.riot_puuid))
-    .orderBy(desc(matchRecords.rounds_played), ...EARLIEST_ACHIEVEMENT_FIRST)
-    .limit(1);
-  if (rows.length === 0) return;
-  const top = rows[0]!;
-  if (top.rounds_played == null || top.rounds_played <= 0) return;
-  await db.insert(allTimeRecords).values({
-    record_type: 'longest_match_rounds',
-    weapon: '',
-    riot_puuid: top.riot_puuid!,
-    value: top.rounds_played,
-    match_id: top.match_id,
-    achieved_at: top.started_at,
-    prev_value: null,
-    prev_puuid: null,
-  }).onConflictDoNothing();
-}
-
-async function backfillWeeklyMvpRecords(db: AnyDb, nowMs: number): Promise<void> {
-  const allRows = await db
+function computeWeeklyMvpRecords(db: AnyDb, nowMs: number): WeeklyRecordRow[] {
+  const allRows = db
     .select({
       riot_puuid: matchRecords.riot_puuid,
       started_at: matchRecords.started_at,
@@ -339,9 +182,10 @@ async function backfillWeeklyMvpRecords(db: AnyDb, nowMs: number): Promise<void>
     // Oldest first, so the digest window below advances with a single cursor
     // instead of re-deriving the Kyiv wall clock for every one of the group's
     // thousands of rows.
-    .orderBy(asc(matchRecords.started_at));
+    .orderBy(asc(matchRecords.started_at))
+    .all();
 
-  if (allRows.length === 0) return;
+  if (allRows.length === 0) return [];
 
   // The window the digest has NOT closed yet — the weekly tick owns it. It is
   // the tick that writes `weekly_records` for the running week, and
@@ -378,6 +222,7 @@ async function backfillWeeklyMvpRecords(db: AnyDb, nowMs: number): Promise<void>
     puuidMap.set(row.riot_puuid!, prev + (row.is_match_mvp ?? 0));
   }
 
+  const records: WeeklyRecordRow[] = [];
   for (const [weekIso, puuidMap] of weekMap.entries()) {
     // Most MVPs, ties to the smallest puuid — the exact rule the live weekly
     // tick uses (`ORDER BY SUM(is_match_mvp) DESC, riot_puuid` in
@@ -394,80 +239,88 @@ async function backfillWeeklyMvpRecords(db: AnyDb, nowMs: number): Promise<void>
     const [leaderPuuid, leaderCount] = leader;
     if (leaderCount < 1) continue;
 
-    await upsertWeeklyLeader(db, {
-      recordType: 'mvp_count_week',
-      weekIso,
-      riotPuuid: leaderPuuid,
+    records.push({
+      record_type: 'mvp_count_week',
+      week_iso: weekIso,
+      riot_puuid: leaderPuuid,
       value: leaderCount,
     });
   }
+  return records;
 }
 
-async function backfillKillsPerWeapon(db: AnyDb): Promise<void> {
-  const rows = await db
-    .select({
-      riot_puuid: matchRecords.riot_puuid,
-      match_id: matchRecords.match_id,
-      started_at: matchRecords.started_at,
-      kill_events_compact: matchRecords.kill_events_compact,
-    })
-    .from(matchRecords)
-    .where(isNotNull(matchRecords.riot_puuid))
-    // upsertRecord replaces only on a strict `>`, so the first row through here
-    // with the top count keeps the weapon. Replay the matches oldest-first,
-    // exactly as the live stream saw them — an unordered scan gave a tied
-    // weapon record to whichever row SQLite listed first.
-    .orderBy(...EARLIEST_ACHIEVEMENT_FIRST);
+interface WeaponKillsRow {
+  riot_puuid: string;
+  match_id: string;
+  started_at: number;
+  weapon: string;
+  kills: number;
+}
 
-  if (rows.length === 0) return;
+/**
+ * Best single-match kill count per weapon.
+ *
+ * The counting happens inside SQLite on purpose. `kill_events_compact` holds
+ * every kill of the lobby (~30 KB a row, ~500 MB in total by 2026-12); reading
+ * the column into JS outgrew the container's 512 MB and the kernel killed the
+ * bot mid-rebuild (2026-12-01). Never select that column across the table.
+ */
+function computeKillsPerWeapon(db: AnyDb): AllTimeRecordRow[] {
+  const rows: WeaponKillsRow[] = db.all(sql`
+    SELECT riot_puuid, match_id, started_at, weapon, COUNT(*) AS kills
+    FROM (
+      SELECT
+        m.riot_puuid, m.match_id, m.started_at,
+        CASE WHEN k.type = 'object' THEN json_extract(k.value, '$.weapon') END AS weapon,
+        CASE WHEN k.type = 'object' THEN json_extract(k.value, '$.attacker_puuid') END AS attacker
+      FROM match_records m,
+        json_each(CASE WHEN json_valid(m.kill_events_compact) THEN m.kill_events_compact ELSE '[]' END) k
+      WHERE m.riot_puuid IS NOT NULL
+    )
+    WHERE attacker = riot_puuid AND weapon IS NOT NULL
+    GROUP BY riot_puuid, match_id, weapon
+    ORDER BY started_at, riot_puuid, match_id
+  `);
 
+  // Oldest match first and a strict `>`, exactly as the live stream saw them
+  // (EARLIEST_ACHIEVEMENT_FIRST): a tied weapon stays with whoever got there
+  // first. Counts accumulate because one match may name the same weapon both by
+  // id and by name.
+  const counts = new Map<string, number>();
+  const bestByWeapon = new Map<string, WeaponKillsRow & { value: number }>();
   for (const row of rows) {
-    const puuid = row.riot_puuid!;
-    let kills: KillEventCompact[];
-    try {
-      kills = JSON.parse(row.kill_events_compact as string) as KillEventCompact[];
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(kills) || kills.length === 0) continue;
-
-    const byWeapon = new Map<string, number>();
-    for (const k of kills) {
-      if (k.attacker_puuid !== puuid) continue;
-      if (BACKFILL_EXCLUDED.has(k.weapon)) continue;
-      const w = backfillCanonicalWeapon(k.weapon);
-      byWeapon.set(w, (byWeapon.get(w) ?? 0) + 1);
-    }
-
-    for (const [weapon, count] of byWeapon) {
-      await upsertRecord(db, {
-        recordType: 'kills_per_weapon',
-        weapon,
-        value: count,
-        riotPuuid: puuid,
-        matchId: row.match_id,
-        achievedAt: row.started_at,
-      });
-    }
+    if (BACKFILL_EXCLUDED.has(row.weapon)) continue;
+    const weapon = backfillCanonicalWeapon(row.weapon);
+    const key = `${row.match_id}|${row.riot_puuid}|${weapon}`;
+    const value = (counts.get(key) ?? 0) + row.kills;
+    counts.set(key, value);
+    if (value > (bestByWeapon.get(weapon)?.value ?? 0)) bestByWeapon.set(weapon, { ...row, value });
   }
+
+  return [...bestByWeapon].map(([weapon, best]) => toRecordRow('kills_per_weapon', weapon, best));
 }
 
 /**
  * Clear derived records and rebuild all record types from surviving match_records.
  * This re-attributes records to the best remaining member after a purge.
+ *
+ * All or nothing: a rebuild that throws or is killed midway leaves the previous
+ * records in place. It used to clear first and count afterwards, so the
+ * 2026-12-01 crash left the weapon records empty and the digest crowned
+ * «Sheriff · 7» over a best of 15. Counting stays outside the transaction
+ * because it takes seconds and would hold the write lock against a live bot
+ * when this runs from `scripts/launch/backfill-records.ts`.
  */
 export async function rebuildAllRecords(db: AnyDb, nowMs: number = Date.now()): Promise<void> {
-  await clearDerivedRecords(db);
-  await backfillKillsMatch(db);
-  await backfillDamageDealtMatch(db);
-  await backfillDamageReceivedMatch(db);
-  await backfillDeathsMatch(db);
-  await backfillHeadshotsMatch(db);
-  await backfillLegshotsMatch(db);
-  await backfillDiedFirstRoundsMatch(db);
-  await backfillSurvivedLastRoundsMatch(db);
-  await backfillLongestMatchMinutes(db);
-  await backfillLongestMatchRounds(db);
-  await backfillWeeklyMvpRecords(db, nowMs);
-  await backfillKillsPerWeapon(db);
+  const allTime = [
+    ...MATCH_RECORD_SPECS.flatMap((spec) => computeMatchRecord(db, spec)),
+    ...computeKillsPerWeapon(db),
+  ];
+  const weekly = computeWeeklyMvpRecords(db, nowMs);
+
+  db.transaction((tx: AnyDb) => {
+    clearDerivedRecords(tx);
+    for (const row of allTime) tx.insert(allTimeRecords).values(row).run();
+    for (const row of weekly) tx.insert(weeklyRecords).values(row).run();
+  });
 }
