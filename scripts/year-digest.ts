@@ -32,7 +32,7 @@ try {
     console.log(`Posted to the group: message ${await publishYearDigest(io)}`);
   } else {
     const html = buildYearDigest(new Database(databaseFile, { readonly: true }), WINDOW);
-    console.log(html.replace(/<br>|<\/h\d>/g, '\n').replace(/<[^>]+>/g, ''));
+    console.log(html.replace(/<br>|<\/h\d>|<\/li>/g, '\n').replace(/<[^>]+>/g, ''));
     console.log(`Preview sent to the owner: message ${await previewYearDigest(html, io)}`);
   }
 } catch (err) {

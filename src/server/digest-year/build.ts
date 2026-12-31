@@ -1,6 +1,6 @@
 /**
  * build.ts — the year digest: one Rich Message with the group's year in numbers
- * followed by the year's awards, a line for everyone the awards left out, and
+ * followed by the year's awards and records, a line for everyone the awards left out, and
  * the New Year greeting.
  *
  * Posted by hand once a year through `scripts/year-digest.ts`, after the owner
@@ -11,6 +11,8 @@
  * since October 2026 (#385), so a yearly count would be wrong for 2026.
  */
 
+import { yearRecords } from './records.ts';
+import { bump, byValue, count, dayText, dec, kyiv, matchesText, MONTHS, num, pct, sum, type MatchRow } from './shared.ts';
 import { readOccurrences } from '../digest/ace-knife.ts';
 import { decodeRounds } from '../lib/match-codec.ts';
 import { findDeficit, type Deficit } from '../publisher/detectors/match-comeback.ts';
@@ -46,16 +48,6 @@ const MIN_SHARE_MATCHES = 10;
 /** How many people may get the same kind of fact, so the section does not repeat itself. */
 const MAX_SAME_FACT = 5;
 
-const MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
-const MONTHS_GENITIVE = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
-
-interface MatchRow {
-  puuid: string; matchId: string; startedAt: number; map: string; agent: string;
-  kills: number; deaths: number; assists: number; result: string;
-  head: number; body: number; legs: number; mvp: number; lengthMs: number;
-  roundsWon: number | null; rankAfter: string | null; rounds: string | null;
-}
-
 interface PlayerYear {
   puuid: string; nameHtml: string; matches: number;
   kills: number; deaths: number; assists: number; mvp: number; hours: number;
@@ -64,33 +56,6 @@ interface PlayerYear {
   lossStreak: number; winStreak: number; maxKills: number; maxAssists: number; firstRank: string | null; lastRank: string | null;
   aces: number; knives: number;
 }
-
-const kyivParts = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',
-});
-
-function kyiv(ms: number): { day: string; hour: number } {
-  const p = Object.fromEntries(kyivParts.formatToParts(ms).map((x) => [x.type, x.value]));
-  return { day: `${p['year']}-${p['month']}-${p['day']}`, hour: Number(p['hour']) };
-}
-
-const num = (n: number): string => Math.floor(n).toLocaleString('ru-RU').replace(/\s/g, ' ');
-const dec = (n: number, digits: number): string => n.toFixed(digits).replace('.', ',');
-const pct = (share: number): string => `${Math.round(100 * share)}%`;
-
-function count(n: number, one: string, few: string, many: string): string {
-  const whole = Math.floor(n);
-  const tens = whole % 100;
-  const units = whole % 10;
-  const word = tens > 10 && tens < 20 ? many : units === 1 ? one : units > 1 && units < 5 ? few : many;
-  return `${num(whole)} ${word}`;
-}
-const matchesText = (n: number): string => count(n, 'матч', 'матча', 'матчей');
-
-const bump = <K>(m: Map<K, number>, key: K, by = 1): void => void m.set(key, (m.get(key) ?? 0) + by);
-const byValue = <K>(m: Map<K, number>): Array<[K, number]> => [...m].sort((a, b) => b[1] - a[1]);
-const sum = <T>(items: T[], f: (x: T) => number): number => items.reduce((s, x) => s + f(x), 0);
-const dayText = (day: string): string => `${Number(day.slice(8))} ${MONTHS_GENITIVE[Number(day.slice(5, 7)) - 1]}`;
 
 /** Everyone on the best value, or [] when nobody qualifies. Ties share the award. */
 function leaders(players: PlayerYear[], value: (p: PlayerYear) => number, minMatches = 1): PlayerYear[] {
@@ -159,21 +124,27 @@ export function buildYearDigest(db: YearDb, window: YearWindow): string {
   const rows = (db.prepare(`
     SELECT riot_puuid puuid, match_id matchId, started_at startedAt, map, agent, kills, deaths, assists, result,
            coalesce(headshots, 0) head, coalesce(bodyshots, 0) body, coalesce(legshots, 0) legs,
-           coalesce(is_match_mvp, 0) mvp, coalesce(game_length_ms, 0) lengthMs, team_rounds_won roundsWon, rank_after rankAfter, rounds_compact rounds
+           coalesce(is_match_mvp, 0) mvp, coalesce(game_length_ms, 0) lengthMs, team_rounds_won roundsWon,
+           team_rounds_lost roundsLost, rounds_played roundsPlayed, coalesce(died_first_rounds, 0) diedFirst, per_round_afk_compact afk, rank_after rankAfter, rounds_compact rounds
     FROM match_records WHERE started_at >= ? AND started_at < ? ORDER BY started_at`)
     .all(window.from, window.to) as MatchRow[]).filter((m) => nameOf.has(m.puuid));
   if (rows.length === 0) throw new Error('no matches in the window');
 
   const events = (db.prepare(`
-    SELECT e.event_type type, e.riot_puuid puuid, e.payload_json payload
+    SELECT e.event_type type, e.riot_puuid puuid, e.match_id matchId, e.payload_json payload
     FROM detected_events e JOIN match_records m ON m.match_id = e.match_id AND m.riot_puuid = e.riot_puuid
     WHERE e.event_type IN ('ace', 'knife_kill') AND m.started_at >= ? AND m.started_at < ?`)
-    .all(window.from, window.to) as Array<{ type: string; puuid: string; payload: string }>);
+    .all(window.from, window.to) as Array<{ type: string; puuid: string; matchId: string; payload: string }>);
   const aces = new Map<string, number>();
   const knives = new Map<string, number>();
+  const knivesInMatch = new Map<string, number>();
   for (const e of events) {
     if (e.type === 'ace') bump(aces, e.puuid, readOccurrences('ace', e.payload));
-    if (e.type === 'knife_kill') bump(knives, e.puuid, readOccurrences('knife_kill', e.payload));
+    if (e.type === 'knife_kill') {
+      const n = readOccurrences('knife_kill', e.payload);
+      bump(knives, e.puuid, n);
+      bump(knivesInMatch, `${e.matchId}|${e.puuid}`, n);
+    }
   }
 
   // Counted inside SQLite: the kill blobs are ~30 KB per row and must not all be loaded at once.
@@ -181,6 +152,7 @@ export function buildYearDigest(db: YearDb, window: YearWindow): string {
     SELECT m.riot_puuid puuid, json_extract(k.value, '$.weapon') weapon, count(*) n
     FROM match_records m, json_each(m.kill_events_compact) k
     WHERE m.started_at >= ? AND m.started_at < ? AND json_extract(k.value, '$.attacker_puuid') = m.riot_puuid
+      AND json_extract(k.value, '$.attacker_team') <> json_extract(k.value, '$.victim_team')
     GROUP BY 1, 2`).all(window.from, window.to) as Array<{ puuid: string; weapon: string; n: number }>;
   const weapons = new Map<string, number>();
   const weaponsOf = new Map<string, Map<string, number>>();
@@ -198,6 +170,7 @@ export function buildYearDigest(db: YearDb, window: YearWindow): string {
   const prizes = awards(rows, players, pairs, nameOf);
   return `<h2>🎆 Наш ${window.year}</h2>` + groupYear(rows, players, weapons)
     + '<h2>🏆 Премия года</h2>' + prizes.html
+    + yearRecords(db, window, rows, { nameOf, weaponsOf, knivesInMatch })
     + everyoneElse(players, prizes.named, pairs, weaponsOf, nameOf)
     + greeting(window.year, new Set(rows.map((m) => m.matchId)).size)
     + `<footer>${window.footer ? `${window.footer}. ` : ''}Проценты и K/D: у тех, кто сыграл от ${MIN_MATCHES} матчей</footer>`;
