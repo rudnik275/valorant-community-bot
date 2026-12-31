@@ -31,6 +31,8 @@ export interface RenderPlayerNameOptions {
   tag: string;
   /** Community players render bold; non-community (other match participants) render plain. */
   isCommunity: boolean;
+  /** Drop `#Tag` where a long list has to stay short (year digest). Default: tag shown. */
+  hideTag?: boolean;
   /**
    * Rank label for the match this render is attached to (e.g. "Diamond 3"),
    * as returned by Henrik for that match. Same input type as `rankToEmojiHtml`
@@ -56,7 +58,7 @@ export interface RenderPlayerNameOptions {
  * unrecognised — this function never blocks on missing match data.
  */
 export function renderPlayerName(opts: RenderPlayerNameOptions): string {
-  const { name, tag, isCommunity, rank, agent } = opts;
+  const { name, tag, isCommunity, hideTag, rank, agent } = opts;
 
   const rankEmoji = rankToEmojiHtml(rank ?? undefined);
   const rankPart = rankEmoji ? `${rankEmoji} ` : '';
@@ -64,7 +66,7 @@ export function renderPlayerName(opts: RenderPlayerNameOptions): string {
   const agentEmoji = agentToEmojiHtml(agent ?? undefined);
   const agentPart = agentEmoji ? ` ${agentEmoji}` : '';
 
-  const nameTag = esc(`${name}#${tag}`);
+  const nameTag = esc(hideTag ? name : `${name}#${tag}`);
   const namePart = isCommunity ? `<b>${nameTag}</b>` : nameTag;
 
   return `${rankPart}${namePart}${agentPart}`;
