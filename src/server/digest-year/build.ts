@@ -1,6 +1,7 @@
 /**
  * build.ts — the year digest: one Rich Message with the group's year in numbers
- * followed by the year's awards.
+ * followed by the year's awards, a line for everyone the awards left out, and
+ * the New Year greeting.
  *
  * Posted by hand once a year through `scripts/year-digest.ts`, after the owner
  * has read a preview. Every winner is picked from the data at build time, so
@@ -36,6 +37,14 @@ export interface YearWindow {
 const MIN_MATCHES = 100;
 const MIN_DUO_MATCHES = 60;
 const MIN_MAP_RESULTS = 200;
+/** Personal facts: below these numbers a "most of all" would be about nothing. */
+const MIN_AGENT_MATCHES = 50;
+const MIN_WEAPON_KILLS = 100;
+const MIN_WIN_STREAK = 5;
+const MIN_KNIVES = 5;
+const MIN_SHARE_MATCHES = 10;
+/** How many people may get the same kind of fact, so the section does not repeat itself. */
+const MAX_SAME_FACT = 5;
 
 const MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
 const MONTHS_GENITIVE = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
@@ -52,7 +61,7 @@ interface PlayerYear {
   kills: number; deaths: number; assists: number; mvp: number; hours: number;
   headShare: number; legShare: number; nightShare: number; morningShare: number;
   agents: Map<string, number>; days: Map<string, number>;
-  lossStreak: number; firstRank: string | null; lastRank: string | null;
+  lossStreak: number; winStreak: number; maxKills: number; maxAssists: number; firstRank: string | null; lastRank: string | null;
   aces: number; knives: number;
 }
 
@@ -93,7 +102,7 @@ function leaders(players: PlayerYear[], value: (p: PlayerYear) => number, minMat
 function summarise(puuid: string, nameHtml: string, rows: MatchRow[], aces: number, knives: number): PlayerYear {
   const agents = new Map<string, number>();
   const days = new Map<string, number>();
-  let night = 0, morning = 0, losses = 0, lossStreak = 0;
+  let night = 0, morning = 0, losses = 0, lossStreak = 0, wins = 0, winStreak = 0;
   for (const m of rows) {
     const { day, hour } = kyiv(m.startedAt);
     bump(agents, m.agent);
@@ -102,11 +111,14 @@ function summarise(puuid: string, nameHtml: string, rows: MatchRow[], aces: numb
     if (hour >= 6 && hour < 12) morning++;
     losses = m.result === 'loss' ? losses + 1 : 0;
     lossStreak = Math.max(lossStreak, losses);
+    wins = m.result === 'win' ? wins + 1 : 0;
+    winStreak = Math.max(winStreak, wins);
   }
   const hits = sum(rows, (m) => m.head + m.body + m.legs) || 1;
   const ranks = rows.map((m) => m.rankAfter).filter((r): r is string => (RANK_LABEL_TO_ID[r ?? ''] ?? 0) > 0);
   return {
-    puuid, nameHtml, matches: rows.length, agents, days, lossStreak, aces, knives,
+    puuid, nameHtml, matches: rows.length, agents, days, lossStreak, winStreak, aces, knives,
+    maxKills: Math.max(...rows.map((m) => m.kills)), maxAssists: Math.max(...rows.map((m) => m.assists)),
     kills: sum(rows, (m) => m.kills), deaths: sum(rows, (m) => m.deaths), assists: sum(rows, (m) => m.assists),
     mvp: sum(rows, (m) => m.mvp), hours: sum(rows, (m) => m.lengthMs) / 3_600_000,
     headShare: sum(rows, (m) => m.head) / hits, legShare: sum(rows, (m) => m.legs) / hits,
@@ -115,8 +127,10 @@ function summarise(puuid: string, nameHtml: string, rows: MatchRow[], aces: numb
   };
 }
 
+interface Duo { puuids: [string, string]; matches: number; winShare: number }
+
 /** Pairs who finished a match on the same side. Draws are skipped: they do not tell the sides apart. */
-function duos(rows: MatchRow[]): Array<{ puuids: [string, string]; matches: number; winShare: number }> {
+function duos(rows: MatchRow[]): Duo[] {
   const sides = new Map<string, MatchRow[]>();
   for (const m of rows) {
     if (m.result === 'draw') continue;
@@ -163,20 +177,29 @@ export function buildYearDigest(db: YearDb, window: YearWindow): string {
   }
 
   // Counted inside SQLite: the kill blobs are ~30 KB per row and must not all be loaded at once.
-  const weapons = new Map((db.prepare(`
-    SELECT json_extract(k.value, '$.weapon') weapon, count(*) n
+  const weaponRows = db.prepare(`
+    SELECT m.riot_puuid puuid, json_extract(k.value, '$.weapon') weapon, count(*) n
     FROM match_records m, json_each(m.kill_events_compact) k
     WHERE m.started_at >= ? AND m.started_at < ? AND json_extract(k.value, '$.attacker_puuid') = m.riot_puuid
-    GROUP BY 1 ORDER BY 2 DESC`).all(window.from, window.to) as Array<{ weapon: string; n: number }>).map((w) => [w.weapon, w.n]));
+    GROUP BY 1, 2`).all(window.from, window.to) as Array<{ puuid: string; weapon: string; n: number }>;
+  const weapons = new Map<string, number>();
+  const weaponsOf = new Map<string, Map<string, number>>();
+  for (const w of weaponRows) {
+    bump(weapons, w.weapon, w.n);
+    bump(weaponsOf.get(w.puuid) ?? weaponsOf.set(w.puuid, new Map()).get(w.puuid)!, w.weapon, w.n);
+  }
 
   const perPlayer = new Map<string, MatchRow[]>();
   for (const m of rows) (perPlayer.get(m.puuid) ?? perPlayer.set(m.puuid, []).get(m.puuid)!).push(m);
   const players = [...perPlayer].map(([puuid, ms]) =>
     summarise(puuid, nameOf.get(puuid)!, ms, aces.get(puuid) ?? 0, knives.get(puuid) ?? 0));
 
+  const pairs = duos(rows);
+  const prizes = awards(rows, players, pairs, nameOf);
   return `<h2>🎆 Наш ${window.year}</h2>` + groupYear(rows, players, weapons)
-    + '<h2>🏆 Премия года</h2>' + awards(rows, players, nameOf)
-    + 'С наступающим! 🎄'
+    + '<h2>🏆 Премия года</h2>' + prizes.html
+    + everyoneElse(players, prizes.named, pairs, weaponsOf, nameOf)
+    + greeting(window.year, new Set(rows.map((m) => m.matchId)).size)
     + `<footer>${window.footer ? `${window.footer}. ` : ''}Проценты и K/D: у тех, кто сыграл от ${MIN_MATCHES} матчей</footer>`;
 }
 
@@ -238,12 +261,15 @@ function groupYear(rows: MatchRow[], players: PlayerYear[], weapons: Map<string,
 function awards(
   rows: MatchRow[],
   players: PlayerYear[],
+  pairs: Duo[],
   nameOf: Map<string, string>,
-): string {
+): { html: string; named: Set<string> } {
   const out: string[] = [];
+  const named = new Set<string>();
   const award = (title: string, winners: string, why: string): void =>
     void out.push(`${title}<br>${winners}<br><i>${why}</i><br><br>`);
   const give = (title: string, winners: PlayerYear[], why: (p: PlayerYear) => string): void => {
+    winners.forEach((p) => named.add(p.puuid));
     if (winners.length > 0) award(title, winners.map((p) => p.nameHtml).join(' и '), why(winners[0]!));
   };
   const kd = (p: PlayerYear): number => p.kills / Math.max(1, p.deaths);
@@ -282,8 +308,9 @@ function awards(
   give('🧱 <b>Несгибаемый</b>', leaders(players, (p) => p.lossStreak), (p) =>
     `${count(p.lossStreak, 'поражение', 'поражения', 'поражений')} подряд, и всё ещё с нами`);
 
-  const pairs = duos(rows);
-  const pairNames = (d: { puuids: string[] }): string => d.puuids.map((p) => nameOf.get(p)!).join(' + ');
+  const namesOf = (puuids: string[], separator: string): string =>
+    puuids.map((p) => { named.add(p); return nameOf.get(p)!; }).join(separator);
+  const pairNames = (d: Duo): string => namesOf(d.puuids, ' + ');
   const closest = [...pairs].sort((a, b) => b.matches - a.matches)[0];
   if (closest) award('👯 <b>Неразлучные</b>', pairNames(closest), `${matchesText(closest.matches)} в одной команде`);
   const regular = pairs.filter((d) => d.matches >= MIN_DUO_MATCHES).sort((a, b) => b.winShare - a.winShare);
@@ -309,9 +336,101 @@ function awards(
     .sort((a, b) => b.deficit.maxDeficit - a.deficit.maxDeficit || b.crew.length - a.crew.length)[0];
   if (best) {
     const { displayedPoint: low, playerScore, opponentScore } = best.deficit;
-    award('🔙 <b>Камбэк года</b>', best.crew.map((p) => nameOf.get(p)!).join(', '),
+    award('🔙 <b>Камбэк года</b>', namesOf(best.crew, ', '),
       `с ${low.player}:${low.opponent} до ${playerScore}:${opponentScore} · `
       + richMatchLink({ url: `https://tracker.gg/valorant/match/${best.match.matchId}`, mapName: best.match.map }));
   }
-  return out.join('');
+  return { html: out.join(''), named };
+}
+
+/**
+ * One line for each person the awards did not name, so everybody finds
+ * themselves in the post. Each gets the fact they stand highest with in the
+ * whole group; a fact that is only personal ranks below a real top-3 place.
+ */
+function everyoneElse(
+  players: PlayerYear[],
+  named: Set<string>,
+  pairs: Duo[],
+  weaponsOf: Map<string, Map<string, number>>,
+  nameOf: Map<string, string>,
+): string {
+  const rest = players.filter((p) => !named.has(p.puuid)).sort((a, b) => b.matches - a.matches);
+  if (rest.length === 0) return '';
+
+  const facts: Array<{ kind: string; p: PlayerYear; rank: number; value: number; text: string }> = [];
+  const PERSONAL = 3;
+  const compete = (kind: string, min: number, value: (p: PlayerYear) => number, text: (p: PlayerYear, place: number, alone: boolean) => string | null, handicap = 0): void => {
+    for (const p of rest) {
+      const v = value(p);
+      if (v < min) continue;
+      const place = 1 + players.filter((x) => value(x) > v).length;
+      const sharing = players.filter((x) => value(x) === v).length - 1;
+      const line = text(p, place, sharing === 0);
+      if (line) facts.push({ kind, p, rank: place + sharing + handicap, value: v, text: line });
+    }
+  };
+  /** "больше всех матчей на X: 5", or a second/third place; null further down or on a shared place. */
+  const top3 = (place: number, alone: boolean, genitive: string, dative: string, n: number): string | null =>
+    !alone ? null : place === 1 ? `больше всех ${genitive}: ${num(n)}`
+      : place <= 3 ? `${place === 2 ? 'второе' : 'третье'} место по ${dative}: ${num(n)}` : null;
+
+  for (const agent of new Set(players.flatMap((p) => [...p.agents.keys()]))) {
+    const on = `на ${agentToEmojiHtml(agent)} ${agent}`;
+    compete('agent', MIN_AGENT_MATCHES, (p) => p.agents.get(agent) ?? 0, (p, place, alone) =>
+      top3(place, alone, `матчей ${on}`, `матчам ${on}`, p.agents.get(agent)!));
+  }
+  // Abilities and unknown ids have no weapon icon; the knife has its own line.
+  for (const weapon of new Set([...weaponsOf.values()].flatMap((w) => [...w.keys()]))) {
+    const icon = weaponToEmojiHtml(weapon);
+    if (!icon || weapon === 'Knife') continue;
+    const kills = (p: PlayerYear): number => weaponsOf.get(p.puuid)?.get(weapon) ?? 0;
+    compete('weapon', MIN_WEAPON_KILLS, kills, (p, place, alone) =>
+      top3(place, alone, `убийств из ${icon} ${weapon}`, `убийствам из ${icon} ${weapon}`, kills(p)));
+  }
+  compete('knives', MIN_KNIVES, (p) => p.knives, (p, place, alone) => top3(place, alone, '🔪 убийств ножом', '🔪 убийствам ножом', p.knives));
+  compete('aces', 1, (p) => p.aces, (p, place, alone) => top3(place, alone, '🃏 эйсов', '🃏 эйсам', p.aces));
+  compete('assists', 1, (p) => p.maxAssists, (p, place, alone) =>
+    place === 1 && alone ? `${count(p.maxAssists, 'ассист', 'ассиста', 'ассистов')} за один матч, больше всех` : null);
+  compete('streak', MIN_WIN_STREAK, (p) => p.winStreak, (p, place) =>
+    `${count(p.winStreak, 'победа', 'победы', 'побед')} подряд${place === 1 ? ', лучшая серия года' : ''}`);
+  const bestMatch = (p: PlayerYear): string => `${count(p.maxKills, 'убийство', 'убийства', 'убийств')} в лучшем матче`;
+  compete('kills', 1, (p) => p.maxKills, bestMatch);
+
+  const enough = (p: PlayerYear, n: number): number => (p.matches >= MIN_SHARE_MATCHES ? n / p.matches : 0);
+  compete('knife-rate', Number.MIN_VALUE, (p) => (p.knives >= MIN_KNIVES ? enough(p, p.knives) : 0), (p) =>
+    `🔪 ${count(p.knives, 'убийство', 'убийства', 'убийств')} ножом`, PERSONAL);
+  compete('main', Number.MIN_VALUE, (p) => enough(p, byValue(p.agents)[0]![1]), (p) => {
+    const [agent, n] = byValue(p.agents)[0]!;
+    return `${n === p.matches ? 'все' : `${num(n)} из них`} на ${agentToEmojiHtml(agent)} ${agent}`;
+  }, PERSONAL);
+  const mateOf = new Map<string, { puuid: string; matches: number }>();
+  for (const { puuids: [a, b], matches } of pairs) {
+    for (const [me, mate] of [[a, b], [b, a]] as const) {
+      if (matches > (mateOf.get(me)?.matches ?? 0)) mateOf.set(me, { puuid: mate, matches });
+    }
+  }
+  compete('mate', Number.MIN_VALUE, (p) => enough(p, mateOf.get(p.puuid)?.matches ?? 0), (p) => {
+    const mate = mateOf.get(p.puuid)!;
+    return `${num(mate.matches)} из них вместе с ${nameOf.get(mate.puuid)}`;
+  }, PERSONAL);
+
+  const chosen = new Map<string, string>();
+  const used = new Map<string, number>();
+  for (const f of facts.sort((a, b) => a.rank - b.rank || b.value - a.value)) {
+    if (chosen.has(f.p.puuid) || (used.get(f.kind) ?? 0) >= MAX_SAME_FACT) continue;
+    chosen.set(f.p.puuid, f.text);
+    bump(used, f.kind);
+  }
+  return '<h2>🌟 Без кого год был бы не тот</h2><ul>'
+    + rest.map((p) => `<li>${p.nameHtml} · ${matchesText(p.matches)}<br><i>${chosen.get(p.puuid) ?? bestMatch(p)}</i></li>`).join('')
+    + '</ul>';
+}
+
+function greeting(year: number, matches: number): string {
+  return '<h2>🎄 С Новым годом!</h2>' + [
+    `Спасибо каждому за эти ${matchesText(matches)}: за победы, за камбэки и даже за серии поражений.`,
+    `Пусть в ${year + 1} хедшоты залетают сами, тиммейты не ливают, а ранг растёт быстрее, чем горит стул.`,
+    'Здоровья, мира и побольше вечеров, когда все в сборе. С наступающим! 🥂',
+  ].join('<br>');
 }

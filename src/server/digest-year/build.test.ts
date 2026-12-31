@@ -92,6 +92,45 @@ describe('buildYearDigest', () => {
     expect(buildYearDigest(db, WINDOW)).toContain('/match/crew');
   });
 
+  /** Leaves no shared awards behind: Ann alone has the busiest day and the most agents. */
+  function annTakesTheSharedAwards(): void {
+    for (const agent of ['Sage', 'Omen', 'Viper', 'Yoru', 'Iso', 'Neon']) play('a', { agent, started_at: at('2026-05-05T18:00:00+03:00') });
+  }
+
+  it('gives everyone without an award their own line with their strongest fact', () => {
+    annTakesTheSharedAwards();
+    for (let i = 0; i < 60; i++) play('c', { agent: 'Clove', result: i % 2 ? 'win' : 'loss' });
+    // Only Dan stays on one agent all year.
+    play('b', { agent: 'Sage', result: 'loss' }); play('c', { agent: 'Sage', result: 'loss' });
+    db.exec(`INSERT INTO users (telegram_id, riot_puuid, riot_name, riot_tag) VALUES (4, 'd', 'Dan', 'EU'), (5, 'e', 'Eve', 'EU')`);
+    for (let i = 0; i < 12; i++) play('d', { agent: 'Sova', kills: 5, result: i % 2 ? 'win' : 'loss' });
+    play('e', { kills: 31 });
+    const section = text().split('🌟 Без кого год был бы не тот\n')[1]!;
+    expect(section).toContain('Cid#EU · 61 матч\nбольше всех матчей на 🦸 Clove: 60');
+    expect(section).toContain('Dan#EU · 12 матчей\nвсе на 🦸 Sova');
+    expect(section).toContain('Eve#EU · 1 матч\n31 убийство в лучшем матче');
+    // Everyone has 2 assists: a shared first place is not "больше всех".
+    expect(section).not.toContain('ассист');
+    // Ann and Bob already have awards.
+    expect(section).not.toMatch(/Ann|Bob/);
+  });
+
+  it('names every player somewhere in the post', () => {
+    db.exec(`INSERT INTO users (telegram_id, riot_puuid, riot_name, riot_tag) VALUES (4, 'd', 'Dan', 'EU')`);
+    annTakesTheSharedAwards();
+    play('c', { kills: 0 }); play('d');
+    expect(text()).toContain('Без кого год был бы не тот');
+    for (const name of ['Ann', 'Bob', 'Cid', 'Dan']) expect(text()).toContain(name);
+  });
+
+  it('leaves the section out when the awards already name everyone', () => {
+    expect(text()).not.toContain('Без кого год был бы не тот');
+  });
+
+  it('ends with the New Year greeting', () => {
+    expect(text()).toMatch(/🎄 С Новым годом!\n.*200 матчей.*2027/s);
+  });
+
   it('is valid Rich HTML: no raw newlines, no link around an icon', () => {
     const html = buildYearDigest(db, WINDOW);
     expect(html).not.toMatch(/\n|undefined|NaN|Infinity/);
