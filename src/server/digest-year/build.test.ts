@@ -23,8 +23,9 @@ describe('buildYearDigest', () => {
     };
     db.prepare(`INSERT INTO match_records (${Object.keys(row).join()}) VALUES (${Object.keys(row).map(() => '?').join()})`).run(...Object.values(row));
   }
-  const text = (): string => buildYearDigest(db, WINDOW).replace(/<br>|<\/h\d>|<\/li>/g, '\n').replace(/<[^>]+>/g, '');
-  const winnerOf = (title: string): string => text().split(`${title}\n`)[1]!.split('\n').slice(0, 2).join(' | ');
+  const text = (): string => buildYearDigest(db, WINDOW).replace(/<br>|<\/?h\d>|<\/?blockquote>|<footer>/g, '\n').replace(/<[^>]+>/g, '');
+  /** What follows the emoji on its line. */
+  const line = (emoji: string): string => text().split('\n').find((l) => l.startsWith(`${emoji} `))!.slice(emoji.length + 1);
 
   beforeEach(() => {
     seq = 0;
@@ -38,20 +39,20 @@ describe('buildYearDigest', () => {
 
   it('gives rate awards only to people with 100+ matches', () => {
     play('c', { headshots: 100, bodyshots: 0, legshots: 0 });
-    expect(winnerOf('🎯 Прямо в голову')).toMatch(/^Bob#EU \| 27%/);
+    expect(line('🎯')).toMatch(/^Bob · 27% в голову/);
   });
 
   it('shares an award between everyone on the same value', () => {
     play('a', { agent: 'Sage' });
     play('b', { agent: 'Sage' });
-    expect(winnerOf('🎭 Все роли сразу')).toBe('Ann &lt;3#EU и Bob#EU | 2 разных агента за год');
+    expect(line('🎭')).toBe('Ann &lt;3 и Bob · по 2 разных агента');
   });
 
   it('credits the player of the year only with the lists they really lead', () => {
     play('a', { kills: 500 });
     play('b', { match_id: 'ace' });
     db.exec(`INSERT INTO detected_events (event_type, riot_puuid, match_id, payload_json) VALUES ('ace', 'b', 'ace', '{"rounds":[3,9]}')`);
-    expect(winnerOf('👑 Игрок года')).toBe('Ann &lt;3#EU | больше всех убийств (1 500)');
+    expect(line('👑')).toBe('Ann &lt;3 · игрок года, больше всех убийств');
     expect(text()).toContain('2 эйса');
   });
 
@@ -64,20 +65,20 @@ describe('buildYearDigest', () => {
 
   it('counts night and morning by Kyiv time, summer included', () => {
     for (let i = 0; i < 100; i++) play('c', { started_at: at('2026-07-01T00:30:00+03:00') + i * 86_400_000 });
-    expect(winnerOf('🦉 Сова года')).toBe('Cid#EU | 100% матчей после полуночи');
+    expect(line('🦉')).toBe('Cid · сова года, 100% матчей ночью');
   });
 
   it('pairs people on the same side only, and skips draws', () => {
     for (let i = 0; i < 3; i++) { play('a', { match_id: `t${i}` }); play('b', { match_id: `t${i}` }); }
     play('a', { match_id: 'vs' }); play('c', { match_id: 'vs', result: 'loss', team_rounds_won: 7 });
     play('a', { match_id: 'd', result: 'draw' }); play('b', { match_id: 'd', result: 'draw' });
-    expect(winnerOf('👯 Неразлучные')).toBe('Ann &lt;3#EU + Bob#EU | 3 матча в одной команде');
+    expect(line('👯')).toBe('Ann &lt;3 + Bob · 3 матча вместе');
   });
 
   it('measures the climb from the first known rank to the last', () => {
     play('b', { started_at: WINDOW.from, rank_after: 'Unrated' });
     play('b', { started_at: WINDOW.to - 1, rank_after: 'Diamond 2' });
-    expect(winnerOf('📈 Рост года')).toBe('Bob#EU | Gold 1 → Diamond 2');
+    expect(line('📈')).toBe('Bob · рост года, Gold 1 → Diamond 2');
   });
 
   it('picks the biggest comeback, then the one with more of our people', () => {
@@ -88,7 +89,7 @@ describe('buildYearDigest', () => {
     };
     comeback('small', 8, ['a', 'b', 'c']); comeback('solo', 9, ['a']); comeback('crew', 9, ['a', 'c']);
     play('b', { match_id: 'crew', result: 'loss', team_rounds_won: 9, rounds_compact: '[]' });
-    expect(winnerOf('🔙 Камбэк года')).toContain('Ann &lt;3#EU, Cid#EU | с 0:9 до 13:9');
+    expect(line('🔙')).toContain('Ann &lt;3, Cid · камбэк года, с 0:9 до 13:9');
     expect(buildYearDigest(db, WINDOW)).toContain('/match/crew');
   });
 
@@ -106,9 +107,9 @@ describe('buildYearDigest', () => {
     for (let i = 0; i < 12; i++) play('d', { agent: 'Sova', kills: 5, result: i % 2 ? 'win' : 'loss' });
     play('e', { kills: 31 });
     const section = text().split('🌟 Без кого год был бы не тот\n')[1]!;
-    expect(section).toContain('Cid#EU · 61 матч\nбольше всех матчей на 🦸 Clove: 60');
-    expect(section).toContain('Dan#EU · 12 матчей\nвсе на 🦸 Sova');
-    expect(section).toContain('Eve#EU · 1 матч\n31 убийство в лучшем матче');
+    expect(section).toContain('Cid · 60 матчей на 🦸 Clove, больше всех');
+    expect(section).toContain('Dan · все 12 матчей на 🦸 Sova');
+    expect(section).toContain('Eve · 31 убийство за матч');
     // Everyone has 2 assists: a shared first place is not "больше всех".
     expect(section).not.toContain('ассист');
     // Ann and Bob already have awards.
@@ -128,20 +129,19 @@ describe('buildYearDigest', () => {
   });
 
   describe('records', () => {
-    const line = (title: string): string => text().split(title)[1]!.split('\n').slice(0, 2).join(' | ');
     const kill = (attacker: string, victim: string, over: Record<string, unknown> = {}): object =>
       ({ round: 1, attacker_puuid: attacker, victim_puuid: victim, attacker_team: 'Red', victim_team: 'Blue', weapon: 'Vandal', ...over });
     const kills = (...k: object[]): { kill_events_compact: string } => ({ kill_events_compact: JSON.stringify(k) });
 
     it('names everyone who shares the kill record, and the best game that was still lost', () => {
       play('a', { kills: 42 }); play('b', { kills: 42, result: 'loss', team_rounds_won: 11, team_rounds_lost: 13 });
-      expect(line('💥 Рубка года')).toBe(': 42 убийства за матч | Ann &lt;3#EU, Bob#EU');
-      expect(line('🥲 Всё зря')).toMatch(/^: 42 убийства и поражение 11:13 \| Bob#EU · /);
+      expect(line('💥')).toBe('Ann &lt;3, Bob · 42 убийства');
+      expect(line('🥲')).toMatch(/^Bob · 42 убийства и поражение 11:13 · /);
     });
 
     it('takes the passenger of the year from finished wins only', () => {
       play('c', { kills: 0, team_rounds_won: 4 }); play('b', { kills: 1, result: 'win' });
-      expect(line('😴 Пассажир года')).toMatch(/^: 1 убийство и победа 13:7 \| Bob#EU/);
+      expect(line('😴')).toMatch(/^Bob · 1 убийство и победа 13:7 · /);
     });
 
     it('counts a duel both ways, and leaves team kills out of it', () => {
@@ -149,57 +149,71 @@ describe('buildYearDigest', () => {
       const b = Array.from({ length: 5 }, () => kill('b', 'a'));
       const own = Array.from({ length: 3 }, () => kill('b', 'a', { victim_team: 'Red' }));
       play('a', { match_id: 'duel', ...kills(...a, ...b, ...own) }); play('b', { match_id: 'duel', ...kills(...a, ...b, ...own) });
-      expect(line('⚔️ Вендетта года')).toBe(': 12 убийств друг друга | Ann &lt;3#EU 7:5 Bob#EU');
-      expect(line('🫠 Бей своих')).toBe(': 3 тимкилла по одному и тому же тиммейту | Bob#EU → Ann &lt;3#EU');
+      expect(line('⚔️')).toBe('Ann &lt;3 7:5 Bob · вендетта года');
+      expect(line('🫠')).toBe('Bob → Ann &lt;3 · 3 тимкилла');
     });
 
     it('counts duels from matches stored only for one of the two', () => {
       play('a', kills(...Array.from({ length: 8 }, () => kill('a', 'c')), ...Array.from({ length: 4 }, () => kill('c', 'a'))));
-      expect(line('⚔️ Вендетта года')).toMatch(/^: 12 убийств друг друга \| Ann &lt;3#EU 8:4 Cid#EU/);
+      expect(line('⚔️')).toBe('Ann &lt;3 8:4 Cid · вендетта года');
     });
 
     it('names the stranger who killed one of us most', () => {
       db.exec(`INSERT INTO match_rosters (match_id, riot_puuid, team, name, tag, inserted_at) VALUES ('x', 'zz', 'Red', '<Zed>', 'EU', 1)`);
       play('b', kills(...Array.from({ length: 6 }, () => kill('zz', 'b')))); play('b', kills(...Array.from({ length: 5 }, () => kill('zz', 'b'))));
-      expect(line('👹 Заклятый враг')).toBe(': &lt;Zed&gt;#EU, 11 убийств за 2 матча | Bob#EU');
+      expect(line('👹')).toBe('Bob · 11 смертей от одного и того же &lt;Zed&gt;');
     });
 
     it('does not blame Clove for her ultimate running out', () => {
       play('a', kills(kill('a', 'a', { weapon: 'Not Dead Yet', victim_team: 'Red' }), kill('a', 'a', { weapon: 'Not Dead Yet', victim_team: 'Red' })));
       play('b', kills(kill('b', 'b', { weapon: '', victim_team: 'Red' })));
-      expect(line('🧨 Сам себе враг')).toBe(': 1 смерть без помощи соперника | Bob#EU');
+      expect(line('🧨')).toBe('Bob · 1 смерть без помощи врага');
     });
 
     it('ends a sitting at a break longer than half an hour', () => {
       const start = at('2026-12-01T10:00:00+02:00');
       for (let i = 0; i < 6; i++) play('c', { started_at: start + i * 3_600_000 });
       play('c', { started_at: start + 6 * 3_600_000 + 60_000 });
-      expect(line('🪑 За один присест')).toBe(': 6 матчей за 5 часов, перерывы не дольше получаса | Cid#EU');
+      expect(line('🪑')).toBe('Cid · 6 матчей за 5 часов почти без пауз');
     });
 
     it('shows who played whom when more than a team of ours met', () => {
       db.exec(`INSERT INTO users (telegram_id, riot_puuid, riot_name, riot_tag) VALUES (4, 'd', 'Dan', 'EU'), (5, 'e', 'Eve', 'EU'), (6, 'f', 'Fay', 'EU')`);
       for (const p of ['a', 'b']) play(p, { match_id: 'party' });
       for (const p of ['c', 'd', 'e', 'f']) play(p, { match_id: 'party', result: 'loss', team_rounds_won: 7, team_rounds_lost: 13 });
-      expect(line('🎪 Полный дом')).toMatch(/^: 6 наших в одном матче \| Ann &lt;3#EU, Bob#EU 13:7 Cid#EU, Dan#EU, Eve#EU, Fay#EU · /);
+      expect(line('🎪')).toMatch(/^6 наших в одном матче: Ann &lt;3, Bob 13:7 Cid, Dan, Eve, Fay · /);
     });
 
     it('counts AFK rounds of the player, not of the whole lobby', () => {
       const away = Object.fromEntries(Array.from({ length: 12 }, (_, r) => [r, r < 11 ? ['c', 'zz'] : ['zz']]));
       play('c', { per_round_afk_compact: JSON.stringify(away) });
-      expect(line('☕ Чай сам себя не нальёт')).toBe(': 11 раундов в АФК | Cid#EU');
+      expect(line('☕')).toBe('Cid · 11 раундов в АФК');
     });
 
     it('does not take the personal line away from someone who only has a record', () => {
       annTakesTheSharedAwards();
       play('c', { deaths: 40 });
-      expect(line('🧲 Магнит для пуль')).toMatch(/40 смертей за матч \| Cid#EU/);
-      expect(text().split('Без кого год был бы не тот')[1]).toContain('Cid#EU');
+      expect(line('🧲')).toMatch(/^Cid · 40 смертей · /);
+      expect(text().split('Без кого год был бы не тот')[1]).toContain('Cid · ');
     });
   });
 
+  it('keeps the tag only for namesakes', () => {
+    db.exec(`INSERT INTO users (telegram_id, riot_puuid, riot_name, riot_tag) VALUES (4, 'd', 'Bob', 'RU')`);
+    play('d');
+    expect(text()).toContain('Bob#EU');
+    expect(text()).toContain('Bob#RU');
+    expect(text()).not.toContain('Cid#EU');
+  });
+
   it('ends with the New Year greeting', () => {
-    expect(text()).toMatch(/🎄 С Новым годом!\n.*200 матчей.*2027/s);
+    expect(text()).toMatch(/🎄 С Новым годом!\n+Спасибо за эти 200 матчей.*2027/s);
+  });
+
+  it('shows only the pictures it is given', () => {
+    const html = buildYearDigest(db, { ...WINDOW, images: ['cover', 'greeting'] });
+    expect(html.match(/<img [^>]*>/g)).toEqual(['<img src="tg://photo?id=cover"/>', '<img src="tg://photo?id=greeting"/>']);
+    expect(buildYearDigest(db, WINDOW)).not.toContain('<img');
   });
 
   it('is valid Rich HTML: no raw newlines, no link around an icon', () => {

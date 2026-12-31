@@ -15,14 +15,22 @@
  * media URLs in the `html` field, and embedding a locally-generated PNG buffer
  * requires the `tg://photo?id=` + `attach://` multipart path through this
  * untyped raw proxy, which is fragile. The existing best-effort photo-reply
- * flow is kept instead, so this wrapper stays `html`-only.
+ * flow is kept there. The year digest does upload its pictures this way: it is
+ * sent by hand after a preview, so a refusal is seen before anyone else sees it.
  */
 
-import type { Api } from 'grammy';
+import { InputFile, type Api } from 'grammy';
 
 /** The `InputRichMessage` value — html variant only (see module header). */
 export interface InputRichMessageHtml {
   html: string;
+  media?: Array<{ id: string; media: { type: 'photo'; media: InputFile } }>;
+}
+
+/** A local picture the html shows with `<img src="tg://photo?id=ID"/>`. */
+export interface RichPhoto {
+  id: string;
+  path: string;
 }
 
 /** Narrow view of the raw-API surface we use for `sendRichMessage`. */
@@ -46,11 +54,17 @@ export async function sendRichMessageHtml(
   api: Api,
   chatId: number,
   html: string,
+  photos: RichPhoto[] = [],
 ): Promise<{ message_id: number }> {
   const raw = api.raw as unknown as RawSendRichMessage;
   const res = await raw.sendRichMessage({
     chat_id: chatId,
-    rich_message: { html },
+    rich_message: {
+      html,
+      ...(photos.length > 0
+        ? { media: photos.map((p) => ({ id: p.id, media: { type: 'photo' as const, media: new InputFile(p.path) } })) }
+        : {}),
+    },
   });
   return { message_id: res.message_id };
 }

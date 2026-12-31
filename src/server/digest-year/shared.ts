@@ -31,6 +31,8 @@ export function count(n: number, one: string, few: string, many: string): string
   const word = tens > 10 && tens < 20 ? many : units === 1 ? one : units > 1 && units < 5 ? few : many;
   return `${num(whole)} ${word}`;
 }
+/** Genitive, for "25 из 36 матчей". */
+export const matchesOf = (n: number): string => count(n, 'матча', 'матчей', 'матчей');
 export const matchesText = (n: number): string => count(n, 'матч', 'матча', 'матчей');
 
 export const bump = <K>(m: Map<K, number>, key: K, by = 1): void => void m.set(key, (m.get(key) ?? 0) + by);

@@ -11,8 +11,9 @@
  * since October 2026 (#385), so a yearly count would be wrong for 2026.
  */
 
+import { imageTag, type YearImage } from './images.ts';
 import { yearRecords } from './records.ts';
-import { bump, byValue, count, dayText, dec, kyiv, matchesText, MONTHS, num, pct, sum, type MatchRow } from './shared.ts';
+import { bump, byValue, count, dayText, dec, kyiv, matchesOf, matchesText, MONTHS, num, pct, sum, type MatchRow } from './shared.ts';
 import { readOccurrences } from '../digest/ace-knife.ts';
 import { decodeRounds } from '../lib/match-codec.ts';
 import { findDeficit, type Deficit } from '../publisher/detectors/match-comeback.ts';
@@ -33,6 +34,8 @@ export interface YearWindow {
   to: number;
   /** Set when counting did not start in January; shown in the footer. */
   footer?: string;
+  /** Pictures sent along with the post; a missing one is simply left out. */
+  images?: YearImage[];
 }
 
 /** Percentages and averages only compete from this many matches up. */
@@ -119,7 +122,10 @@ function duos(rows: MatchRow[]): Duo[] {
 export function buildYearDigest(db: YearDb, window: YearWindow): string {
   const users = db.prepare('SELECT riot_puuid puuid, riot_name name, riot_tag tag FROM users WHERE riot_puuid IS NOT NULL')
     .all() as Array<{ puuid: string; name: string | null; tag: string | null }>;
-  const nameOf = new Map(users.map((u) => [u.puuid, renderPlayerName({ name: u.name ?? '', tag: u.tag ?? '', isCommunity: true })]));
+  // Tags only tell namesakes apart; everyone else reads better without one.
+  const nameOf = new Map(users.map((u) => [u.puuid, renderPlayerName({
+    name: u.name ?? '', tag: u.tag ?? '', isCommunity: true, hideTag: users.filter((x) => x.name === u.name).length === 1,
+  })]));
 
   const rows = (db.prepare(`
     SELECT riot_puuid puuid, match_id matchId, started_at startedAt, map, agent, kills, deaths, assists, result,
@@ -168,12 +174,13 @@ export function buildYearDigest(db: YearDb, window: YearWindow): string {
 
   const pairs = duos(rows);
   const prizes = awards(rows, players, pairs, nameOf);
-  return `<h2>🎆 Наш ${window.year}</h2>` + groupYear(rows, players, weapons)
-    + '<h2>🏆 Премия года</h2>' + prizes.html
-    + yearRecords(db, window, rows, { nameOf, weaponsOf, knivesInMatch })
+  const image = (name: YearImage): string => (window.images?.includes(name) ? imageTag(name) : '');
+  return `<h2>🎆 Наш ${window.year}</h2>` + image('cover') + groupYear(rows, players, weapons)
+    + image('awards') + '<h3>🏆 Премия года</h3>' + prizes.lines.join('<br>')
+    + image('records') + yearRecords(db, window, rows, { nameOf, knivesInMatch })
     + everyoneElse(players, prizes.named, pairs, weaponsOf, nameOf)
-    + greeting(window.year, new Set(rows.map((m) => m.matchId)).size)
-    + `<footer>${window.footer ? `${window.footer}. ` : ''}Проценты и K/D: у тех, кто сыграл от ${MIN_MATCHES} матчей</footer>`;
+    + image('greeting') + greeting(window.year, new Set(rows.map((m) => m.matchId)).size)
+    + `<footer>${window.footer ? `${window.footer}. ` : ''}Премии за проценты и K/D: от ${MIN_MATCHES} матчей</footer>`;
 }
 
 function groupYear(rows: MatchRow[], players: PlayerYear[], weapons: Map<string, number>): string {
@@ -195,55 +202,45 @@ function groupYear(rows: MatchRow[], players: PlayerYear[], weapons: Map<string,
   }
   const sizes = (m: Map<string, Set<string>>): Array<[string, number]> => byValue(new Map([...m].map(([k, s]) => [k, s.size])));
 
-  const hours = sum(players, (p) => p.hours);
-  const wins = rows.filter((m) => m.result === 'win').length;
-  const losses = rows.filter((m) => m.result === 'loss').length;
-  const busiestMonth = sizes(months)[0]![1];
+  const byMonth = [...months].sort().map(([month, ids]) => ({ name: MONTHS[Number(month.slice(5)) - 1]!, n: ids.size }));
+  const busiest = Math.max(...byMonth.map((m) => m.n));
+  const chart = byMonth.map((m) => '▁▂▃▄▅▆▇█'[Math.max(0, Math.round((8 * m.n) / busiest) - 1)]).join('');
   const [hotDay, hotDayMatches] = sizes(days)[0]!;
-  const [topMap, topMapMatches] = sizes(maps)[0]!;
+  const [topMap] = sizes(maps)[0]!;
   const [topAgent] = byValue(agents)[0]!;
+  const [topWeapon] = byValue(weapons)[0] ?? [''];
   const rated = [...mapResults].filter(([, r]) => r.n >= MIN_MAP_RESULTS)
     .map(([map, r]) => ({ map, share: r.wins / r.n })).sort((a, b) => b.share - a.share);
-  const [topWeapon, topWeaponKills] = byValue(weapons)[0] ?? ['', 0];
+  const mapLine = (emoji: string, r: { map: string; share: number }): string => `${emoji} ${mapToEmojiHtml(r.map)} ${r.map} · ${pct(r.share)} побед`;
+  const favourites = [`${mapToEmojiHtml(topMap)} ${topMap}`, `${agentToEmojiHtml(topAgent)} ${topAgent}`,
+    ...(topWeapon ? [`${weaponToEmojiHtml(topWeapon)} ${topWeapon}`] : [])];
 
   return [
-    `🎮 <b>${matchesText(new Set(rows.map((m) => m.matchId)).size)}</b>`,
-    `⏱ <b>${count(hours, 'час', 'часа', 'часов')}</b> на всех, это ${count(hours / 24, 'сутки', 'суток', 'суток')}`,
-    `💀 <b>${count(sum(rows, (m) => m.kills), 'убийство', 'убийства', 'убийств')}</b>, умерли ${count(sum(rows, (m) => m.deaths), 'раз', 'раза', 'раз')}`,
-    `🃏 <b>${count(sum(players, (p) => p.aces), 'эйс', 'эйса', 'эйсов')}</b> и 🔪 <b>${count(sum(players, (p) => p.knives), 'убийство', 'убийства', 'убийств')}</b> ножом`,
-    `⚖️ ${count(wins, 'победа', 'победы', 'побед')} и ${count(losses, 'поражение', 'поражения', 'поражений')}`,
-  ].join('<br>')
-    + '<h3>📅 Как играли</h3>'
-    + [
-      ...[...months].sort().map(([month, ids]) =>
-        `<code>${'▇'.repeat(Math.max(1, Math.round((10 * ids.size) / busiestMonth)))}</code> ${MONTHS[Number(month.slice(5)) - 1]} · ${num(ids.size)}`),
-      `Самый жаркий день: ${dayText(hotDay)}, ${matchesText(hotDayMatches)}`,
-    ].join('<br>')
-    + '<h3>❤️ Что любили</h3>'
-    + [
-      `${mapToEmojiHtml(topMap)} ${topMap}: играли чаще всего, ${matchesText(topMapMatches)}`,
-      ...(rated.length > 1 ? [
-        `${mapToEmojiHtml(rated[0]!.map)} ${rated[0]!.map}: лучшая карта, ${pct(rated[0]!.share)} побед`,
-        `${mapToEmojiHtml(rated.at(-1)!.map)} ${rated.at(-1)!.map}: проклятая карта, ${pct(rated.at(-1)!.share)} побед`,
-      ] : []),
-      `${agentToEmojiHtml(topAgent)} ${topAgent}: любимый агент`,
-      ...(topWeapon ? [`${weaponToEmojiHtml(topWeapon)} ${topWeapon}: ${pct(topWeaponKills / sum([...weapons.values()], (n) => n))} всех убийств`] : []),
-    ].join('<br>');
+    `🎮 <b>${matchesText(new Set(rows.map((m) => m.matchId)).size)}</b>, ${count(sum(players, (p) => p.hours) / 24, 'сутки', 'суток', 'суток')} в игре`,
+    `💀 <b>${count(sum(rows, (m) => m.kills), 'убийство', 'убийства', 'убийств')}</b>`,
+    `🃏 <b>${count(sum(players, (p) => p.aces), 'эйс', 'эйса', 'эйсов')}</b> и 🔪 <b>${num(sum(players, (p) => p.knives))}</b> ножом`,
+    ...(byMonth.length > 1 ? [`📅 ${byMonth[0]!.name} <code>${chart}</code> ${byMonth.at(-1)!.name}`] : []),
+    `🔥 ${dayText(hotDay)} · ${matchesText(hotDayMatches)} за день`,
+    `❤️ ${favourites.join(', ')}`,
+    ...(rated.length > 1 ? [mapLine('🍀', rated[0]!), mapLine('☠️', rated.at(-1)!)] : []),
+  ].join('<br>');
 }
 
+/** One line per award: emoji, who, what for. */
 function awards(
   rows: MatchRow[],
   players: PlayerYear[],
   pairs: Duo[],
   nameOf: Map<string, string>,
-): { html: string; named: Set<string> } {
-  const out: string[] = [];
+): { lines: string[]; named: Set<string> } {
+  const lines: string[] = [];
   const named = new Set<string>();
-  const award = (title: string, winners: string, why: string): void =>
-    void out.push(`${title}<br>${winners}<br><i>${why}</i><br><br>`);
-  const give = (title: string, winners: PlayerYear[], why: (p: PlayerYear) => string): void => {
-    winners.forEach((p) => named.add(p.puuid));
-    if (winners.length > 0) award(title, winners.map((p) => p.nameHtml).join(' и '), why(winners[0]!));
+  const award = (emoji: string, puuids: string[], separator: string, why: string): void => {
+    puuids.forEach((p) => named.add(p));
+    lines.push(`${emoji} ${puuids.map((p) => nameOf.get(p)!).join(separator)} · ${why}`);
+  };
+  const give = (emoji: string, winners: PlayerYear[], why: (p: PlayerYear) => string): void => {
+    if (winners.length > 0) award(emoji, winners.map((p) => p.puuid), ' и ', why(winners[0]!));
   };
   const kd = (p: PlayerYear): number => p.kills / Math.max(1, p.deaths);
   const topAgentOf = (p: PlayerYear): [string, number] => byValue(p.agents)[0]!;
@@ -251,47 +248,42 @@ function awards(
   const climb = (p: PlayerYear): number =>
     (RANK_LABEL_TO_ID[p.lastRank ?? ''] ?? 0) - (RANK_LABEL_TO_ID[p.firstRank ?? ''] ?? 0);
 
-  give('👑 <b>Игрок года</b>', leaders(players, (p) => p.kills), (p) => {
-    const also = [
-      leaders(players, (x) => x.aces).includes(p) ? `эйсов (${p.aces})` : '',
-      leaders(players, (x) => x.knives).includes(p) ? `ножей (${p.knives})` : '',
-      leaders(players, (x) => x.mvp).includes(p) ? `MVP (${p.mvp})` : '',
-    ].filter(Boolean);
-    const all = [`убийств (${num(p.kills)})`, ...also];
-    return `больше всех ${all.length > 1 ? `${all.slice(0, -1).join(', ')} и ${all.at(-1)}` : all[0]}`;
+  give('👑', leaders(players, (p) => p.kills), (p) => {
+    const leads = [
+      'убийств',
+      ...(leaders(players, (x) => x.aces).includes(p) ? ['эйсов'] : []),
+      ...(leaders(players, (x) => x.knives).includes(p) ? ['ножей'] : []),
+      ...(leaders(players, (x) => x.mvp).includes(p) ? ['MVP'] : []),
+    ];
+    return `игрок года, больше всех ${leads.length > 1 ? `${leads.slice(0, -1).join(', ')} и ${leads.at(-1)}` : leads[0]}`;
   });
-  give('🕹 <b>Живёт в игре</b>', leaders(players, (p) => p.matches), (p) =>
-    `${matchesText(p.matches)}, это ${count(p.hours / 24, 'сутки', 'суток', 'суток')} без перерыва`);
-  give('🎯 <b>Прямо в голову</b>', leaders(players, (p) => p.headShare, MIN_MATCHES), (p) =>
-    `${pct(p.headShare)} попаданий в голову${leaders(players, kd, MIN_MATCHES).includes(p) ? ` и лучший K/D: ${dec(kd(p), 2)}` : ''}`);
-  give('🦵 <b>Гроза коленей</b>', leaders(players, (p) => p.legShare, MIN_MATCHES), (p) => `${pct(p.legShare)} попаданий в ноги`);
-  give('🤝 <b>Лучший помощник</b>', leaders(players, (p) => p.assists / p.matches, MIN_MATCHES), (p) => `${dec(p.assists / p.matches, 1)} ассиста за матч`);
-  give('📈 <b>Рост года</b>', leaders(players, climb, MIN_MATCHES), (p) => `${p.firstRank} → ${p.lastRank}`);
-  give('🎭 <b>Все роли сразу</b>', leaders(players, (p) => p.agents.size), (p) => `${count(p.agents.size, 'разный агент', 'разных агента', 'разных агентов')} за год`);
-  give('💍 <b>Однолюб</b>', leaders(players, (p) => topAgentOf(p)[1] / p.matches, MIN_MATCHES), (p) => {
+  give('🕹', leaders(players, (p) => p.matches), (p) => `${matchesText(p.matches)}, ${count(p.hours / 24, 'сутки', 'суток', 'суток')} в игре`);
+  give('🎯', leaders(players, (p) => p.headShare, MIN_MATCHES), (p) =>
+    `${pct(p.headShare)} в голову${leaders(players, kd, MIN_MATCHES).includes(p) ? `, лучший K/D ${dec(kd(p), 2)}` : ''}`);
+  give('🦵', leaders(players, (p) => p.legShare, MIN_MATCHES), (p) => `гроза коленей, ${pct(p.legShare)} в ноги`);
+  give('🤝', leaders(players, (p) => p.assists / p.matches, MIN_MATCHES), (p) => `${dec(p.assists / p.matches, 1)} ассиста за матч`);
+  give('📈', leaders(players, climb, MIN_MATCHES), (p) => `рост года, ${p.firstRank} → ${p.lastRank}`);
+  const universal = leaders(players, (p) => p.agents.size);
+  give('🎭', universal, (p) => `${universal.length > 1 ? 'по ' : ''}${count(p.agents.size, 'разный агент', 'разных агента', 'разных агентов')}`);
+  give('💍', leaders(players, (p) => topAgentOf(p)[1] / p.matches, MIN_MATCHES), (p) => {
     const [agent, n] = topAgentOf(p);
-    return `${pct(n / p.matches)} матчей на ${agentToEmojiHtml(agent)} ${agent}`;
+    return `однолюб, ${pct(n / p.matches)} матчей на ${agentToEmojiHtml(agent)} ${agent}`;
   });
-  give('🦉 <b>Сова года</b>', leaders(players, (p) => p.nightShare, MIN_MATCHES), (p) => `${pct(p.nightShare)} матчей после полуночи`);
-  give('🌅 <b>Жаворонок года</b>', leaders(players, (p) => p.morningShare, MIN_MATCHES), (p) => `${pct(p.morningShare)} матчей до полудня`);
-  give('🏃 <b>Марафон года</b>', leaders(players, (p) => topDayOf(p)[1]), (p) => {
+  give('🦉', leaders(players, (p) => p.nightShare, MIN_MATCHES), (p) => `сова года, ${pct(p.nightShare)} матчей ночью`);
+  give('🌅', leaders(players, (p) => p.morningShare, MIN_MATCHES), (p) => `жаворонок года, ${pct(p.morningShare)} матчей до полудня`);
+  give('🏃', leaders(players, (p) => topDayOf(p)[1]), (p) => {
     const [day, n] = topDayOf(p);
-    return `${matchesText(n)} за один день, ${dayText(day)}`;
+    return `марафон, ${matchesText(n)} за ${dayText(day)}`;
   });
-  give('🧱 <b>Несгибаемый</b>', leaders(players, (p) => p.lossStreak), (p) =>
-    `${count(p.lossStreak, 'поражение', 'поражения', 'поражений')} подряд, и всё ещё с нами`);
+  give('🧱', leaders(players, (p) => p.lossStreak), (p) => `${count(p.lossStreak, 'поражение', 'поражения', 'поражений')} подряд, и всё ещё с нами`);
 
-  const namesOf = (puuids: string[], separator: string): string =>
-    puuids.map((p) => { named.add(p); return nameOf.get(p)!; }).join(separator);
-  const pairNames = (d: Duo): string => namesOf(d.puuids, ' + ');
   const closest = [...pairs].sort((a, b) => b.matches - a.matches)[0];
-  if (closest) award('👯 <b>Неразлучные</b>', pairNames(closest), `${matchesText(closest.matches)} в одной команде`);
+  if (closest) award('👯', closest.puuids, ' + ', `${matchesText(closest.matches)} вместе`);
   const regular = pairs.filter((d) => d.matches >= MIN_DUO_MATCHES).sort((a, b) => b.winShare - a.winShare);
   if (regular.length > 1) {
-    const best = regular[0]!;
-    const worst = regular.at(-1)!;
-    award('💚 <b>Счастливая пара</b>', pairNames(best), `${pct(best.winShare)} побед за ${matchesText(best.matches)}`);
-    award('💔 <b>Вместе лучше не надо</b>', pairNames(worst), `${pct(worst.winShare)} побед за ${matchesText(worst.matches)}`);
+    for (const [emoji, d] of [['💚', regular[0]!], ['💔', regular.at(-1)!]] as const) {
+      award(emoji, d.puuids, ' + ', `${pct(d.winShare)} побед за ${matchesText(d.matches)}`);
+    }
   }
 
   // Read from the rounds, not from match_comeback events: the oldest matches have none.
@@ -309,11 +301,10 @@ function awards(
     .sort((a, b) => b.deficit.maxDeficit - a.deficit.maxDeficit || b.crew.length - a.crew.length)[0];
   if (best) {
     const { displayedPoint: low, playerScore, opponentScore } = best.deficit;
-    award('🔙 <b>Камбэк года</b>', namesOf(best.crew, ', '),
-      `с ${low.player}:${low.opponent} до ${playerScore}:${opponentScore} · `
+    award('🔙', best.crew, ', ', `камбэк года, с ${low.player}:${low.opponent} до ${playerScore}:${opponentScore} · `
       + richMatchLink({ url: `https://tracker.gg/valorant/match/${best.match.matchId}`, mapName: best.match.map }));
   }
-  return { html: out.join(''), named };
+  return { lines, named };
 }
 
 /**
@@ -343,39 +334,39 @@ function everyoneElse(
       if (line) facts.push({ kind, p, rank: place + sharing + handicap, value: v, text: line });
     }
   };
-  /** "больше всех матчей на X: 5", or a second/third place; null further down or on a shared place. */
-  const top3 = (place: number, alone: boolean, genitive: string, dative: string, n: number): string | null =>
-    !alone ? null : place === 1 ? `больше всех ${genitive}: ${num(n)}`
-      : place <= 3 ? `${place === 2 ? 'второе' : 'третье'} место по ${dative}: ${num(n)}` : null;
+  /** The fact with its top-3 place; null further down or on a shared place. */
+  const top3 = (place: number, alone: boolean, fact: string): string | null =>
+    alone && place <= 3 ? `${fact}, ${['больше всех', 'второе место', 'третье место'][place - 1]}` : null;
+  const killsText = (n: number): string => count(n, 'убийство', 'убийства', 'убийств');
 
   for (const agent of new Set(players.flatMap((p) => [...p.agents.keys()]))) {
-    const on = `на ${agentToEmojiHtml(agent)} ${agent}`;
     compete('agent', MIN_AGENT_MATCHES, (p) => p.agents.get(agent) ?? 0, (p, place, alone) =>
-      top3(place, alone, `матчей ${on}`, `матчам ${on}`, p.agents.get(agent)!));
+      top3(place, alone, `${matchesText(p.agents.get(agent)!)} на ${agentToEmojiHtml(agent)} ${agent}`));
   }
   // Abilities and unknown ids have no weapon icon; the knife has its own line.
   for (const weapon of new Set([...weaponsOf.values()].flatMap((w) => [...w.keys()]))) {
     const icon = weaponToEmojiHtml(weapon);
     if (!icon || weapon === 'Knife') continue;
     const kills = (p: PlayerYear): number => weaponsOf.get(p.puuid)?.get(weapon) ?? 0;
-    compete('weapon', MIN_WEAPON_KILLS, kills, (p, place, alone) =>
-      top3(place, alone, `убийств из ${icon} ${weapon}`, `убийствам из ${icon} ${weapon}`, kills(p)));
+    compete('weapon', MIN_WEAPON_KILLS, kills, (p, place, alone) => top3(place, alone, `${killsText(kills(p))} из ${icon} ${weapon}`));
   }
-  compete('knives', MIN_KNIVES, (p) => p.knives, (p, place, alone) => top3(place, alone, '🔪 убийств ножом', '🔪 убийствам ножом', p.knives));
-  compete('aces', 1, (p) => p.aces, (p, place, alone) => top3(place, alone, '🃏 эйсов', '🃏 эйсам', p.aces));
+  compete('knives', MIN_KNIVES, (p) => p.knives, (p, place, alone) => top3(place, alone, `🔪 ${killsText(p.knives)} ножом`));
+  compete('aces', 1, (p) => p.aces, (p, place, alone) => top3(place, alone, `🃏 ${count(p.aces, 'эйс', 'эйса', 'эйсов')}`));
   compete('assists', 1, (p) => p.maxAssists, (p, place, alone) =>
-    place === 1 && alone ? `${count(p.maxAssists, 'ассист', 'ассиста', 'ассистов')} за один матч, больше всех` : null);
+    place === 1 && alone ? `${count(p.maxAssists, 'ассист', 'ассиста', 'ассистов')} за матч, больше всех` : null);
   compete('streak', MIN_WIN_STREAK, (p) => p.winStreak, (p, place) =>
     `${count(p.winStreak, 'победа', 'победы', 'побед')} подряд${place === 1 ? ', лучшая серия года' : ''}`);
-  const bestMatch = (p: PlayerYear): string => `${count(p.maxKills, 'убийство', 'убийства', 'убийств')} в лучшем матче`;
+  const bestMatch = (p: PlayerYear): string => `${killsText(p.maxKills)} за матч`;
   compete('kills', 1, (p) => p.maxKills, bestMatch);
 
   const enough = (p: PlayerYear, n: number): number => (p.matches >= MIN_SHARE_MATCHES ? n / p.matches : 0);
   compete('knife-rate', Number.MIN_VALUE, (p) => (p.knives >= MIN_KNIVES ? enough(p, p.knives) : 0), (p) =>
-    `🔪 ${count(p.knives, 'убийство', 'убийства', 'убийств')} ножом`, PERSONAL);
+    `🔪 ${killsText(p.knives)} ножом за ${matchesText(p.matches)}`, PERSONAL);
+  /** "все 30 матчей" or "25 из 36 матчей". */
+  const part = (n: number, p: PlayerYear): string => (n === p.matches ? `все ${matchesText(n)}` : `${num(n)} из ${matchesOf(p.matches)}`);
   compete('main', Number.MIN_VALUE, (p) => enough(p, byValue(p.agents)[0]![1]), (p) => {
     const [agent, n] = byValue(p.agents)[0]!;
-    return `${n === p.matches ? 'все' : `${num(n)} из них`} на ${agentToEmojiHtml(agent)} ${agent}`;
+    return `${part(n, p)} на ${agentToEmojiHtml(agent)} ${agent}`;
   }, PERSONAL);
   const mateOf = new Map<string, { puuid: string; matches: number }>();
   for (const { puuids: [a, b], matches } of pairs) {
@@ -385,7 +376,7 @@ function everyoneElse(
   }
   compete('mate', Number.MIN_VALUE, (p) => enough(p, mateOf.get(p.puuid)?.matches ?? 0), (p) => {
     const mate = mateOf.get(p.puuid)!;
-    return `${num(mate.matches)} из них вместе с ${nameOf.get(mate.puuid)}`;
+    return `${part(mate.matches, p)} вместе с ${nameOf.get(mate.puuid)}`;
   }, PERSONAL);
 
   const chosen = new Map<string, string>();
@@ -395,15 +386,14 @@ function everyoneElse(
     chosen.set(f.p.puuid, f.text);
     bump(used, f.kind);
   }
-  return '<h2>🌟 Без кого год был бы не тот</h2><ul>'
-    + rest.map((p) => `<li>${p.nameHtml} · ${matchesText(p.matches)}<br><i>${chosen.get(p.puuid) ?? bestMatch(p)}</i></li>`).join('')
-    + '</ul>';
+  return '<h3>🌟 Без кого год был бы не тот</h3>'
+    + rest.map((p) => `${p.nameHtml} · ${chosen.get(p.puuid) ?? bestMatch(p)}`).join('<br>');
 }
 
 function greeting(year: number, matches: number): string {
-  return '<h2>🎄 С Новым годом!</h2>' + [
-    `Спасибо каждому за эти ${matchesText(matches)}: за победы, за камбэки и даже за серии поражений.`,
+  return `<h3>🎄 С Новым годом!</h3><blockquote>${[
+    `Спасибо за эти ${matchesText(matches)}.`,
     `Пусть в ${year + 1} хедшоты залетают сами, тиммейты не ливают, а ранг растёт быстрее, чем горит стул.`,
-    'Здоровья, мира и побольше вечеров, когда все в сборе. С наступающим! 🥂',
-  ].join('<br>');
+    'Здоровья, мира и побольше вечеров, когда все в сборе 🥂',
+  ].join('<br>')}</blockquote>`;
 }
